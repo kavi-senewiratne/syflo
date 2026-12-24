@@ -23,6 +23,8 @@ vi.mock('../api', () => ({
   TreeHasSourceError: class TreeHasSourceError extends Error {},
   api: {
     getTree: vi.fn(),
+    listAllNotes: vi.fn().mockResolvedValue([]),
+    listChatNotes: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn(),
     warmupChat: vi.fn().mockResolvedValue(undefined),
     getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -45,6 +47,8 @@ vi.mock('../api', () => ({
     renameChat: vi.fn(),
     sendMessageStream: vi.fn(),
     explainWord: vi.fn(),
+    getHighlightDefinition: vi.fn(),
+    saveHighlightDefinition: vi.fn(),
     listHighlights: vi.fn(),
     listTreeHighlights: vi.fn(),
     listMessageHighlights: vi.fn(),
@@ -420,7 +424,35 @@ describe('App — Highlight-Flows (Slices 04–06)', () => {
     expect(api.createHighlight).toHaveBeenCalledTimes(1);
   });
 
-  describe('Highlight-Aktionsmenü (Slice 06)', () => {
+  it('ein Swatch-Klick auf eine frische Auswahl speichert die geladene Definition an der neuen Markierung (ADR-0017)', async () => {
+    await openPdfChatAndRightClick();
+    await waitFor(() => expect(screen.getByText('A model that maps states to actions.')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /highlight as agree/i }));
+    await waitFor(() =>
+      expect(api.saveHighlightDefinition).toHaveBeenCalledWith('pdf', 'h1', 'A model that maps states to actions.'),
+    );
+  });
+
+  it('ein Swatch-Klick VOR der Antwort speichert die Definition trotzdem, sobald sie kommt (2026-11-22)', async () => {
+    let resolveExplain: (r: { explanation: string }) => void = () => {};
+    vi.mocked(api.explainWord).mockReturnValueOnce(
+      new Promise<{ explanation: string }>((resolve) => { resolveExplain = resolve; }),
+    );
+    await openPdfChatAndRightClick();
+    await waitFor(() => expect(screen.getByText('Agree')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /highlight as agree/i }));
+    await waitFor(() => expect(api.createHighlight).toHaveBeenCalledTimes(1));
+    expect(api.saveHighlightDefinition).not.toHaveBeenCalled();
+    resolveExplain({ explanation: 'A model that maps states to actions.' });
+    await waitFor(() =>
+      expect(api.saveHighlightDefinition).toHaveBeenCalledWith('pdf', 'h1', 'A model that maps states to actions.'),
+    );
+  });
+
+  // Since 2026-11-20 (design/mockup-highlight-popup-full.html, variant B) a
+  // click on a mark opens the selection popup itself — definition, colors,
+  // note, quote, branch — with the trash in its header; the small menu is gone.
+  describe('Klick auf ein Highlight öffnet das Popup (Slice 06, seit 2026-11-20 Variante B)', () => {
     async function openMenu(highlight: Highlight = savedHighlight) {
       vi.mocked(api.listHighlights).mockResolvedValue([highlight]);
       render(<App />);
@@ -431,43 +463,102 @@ describe('App — Highlight-Flows (Slices 04–06)', () => {
       );
       fireEvent.click(screen.getByTestId(`fake-highlight-${highlight.id}`));
       await waitFor(() =>
-        expect(screen.getByTestId('highlight-actions-menu')).toBeInTheDocument(),
+        expect(screen.getByTestId('popup-delete-highlight')).toBeInTheDocument(),
       );
     }
 
-    it('bietet Umfärben an und patcht die Farbe', async () => {
+    // ADR-0017 (user request 2026-11-20): the definition is remembered with
+    // the mark — served from the store on the next click, never recomputed
+    // until the mark is deleted and the passage marked again.
+    it('nutzt die gespeicherte Definition statt sie neu zu berechnen', async () => {
+      vi.mocked(api.getHighlightDefinition).mockResolvedValue('Stored definition.');
       await openMenu();
-      await waitFor(() => expect(screen.getByRole('button', { name: 'Reference' })).toBeInTheDocument());
-      fireEvent.click(screen.getByRole('button', { name: 'Reference' }));
+      expect(await screen.findByText('Stored definition.')).toBeInTheDocument();
+      expect(api.explainWord).not.toHaveBeenCalled();
+      expect(api.saveHighlightDefinition).not.toHaveBeenCalled();
+    });
+
+    it('speichert eine frisch geladene Definition an der Markierung', async () => {
+      vi.mocked(api.getHighlightDefinition).mockResolvedValue(null);
+      await openMenu();
       await waitFor(() =>
-        expect(api.updateHighlight).toHaveBeenCalledWith('h1', { color: 'blue' }),
+        expect(api.saveHighlightDefinition).toHaveBeenCalledWith('pdf', 'h1', 'A model that maps states to actions.'),
       );
     });
 
-    it('löscht das Highlight, ohne einen Chat anzurühren', async () => {
+    it('zeigt die Definition der Passage und die Farbe der Markierung', async () => {
       await openMenu();
-      fireEvent.click(screen.getByText(/delete highlight/i));
-      await waitFor(() => expect(api.deleteHighlight).toHaveBeenCalledWith('h1'));
-      expect(api.deleteChat).not.toHaveBeenCalled();
-      expect(screen.queryByTestId('highlight-actions-menu')).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(api.explainWord).toHaveBeenCalledWith('inverse dynamics model', expect.any(String), 'c1'),
+      );
+      expect(await screen.findByText('A model that maps states to actions.')).toBeInTheDocument();
+      // The note field belongs to the mark from the first paint.
+      expect(screen.getByTestId('popup-note-section')).toBeInTheDocument();
     });
 
-    it('zeigt "Open linked chat" nur bei verknüpftem Branch und öffnet ihn', async () => {
+    it('bietet Umfärben an und patcht die Farbe', async () => {
+      await openMenu();
+      await waitFor(() => expect(screen.getByRole('button', { name: /highlight as reference/i })).toBeInTheDocument());
+      fireEvent.click(screen.getByRole('button', { name: /highlight as reference/i }));
+      await waitFor(() =>
+        expect(api.updateHighlight).toHaveBeenCalledWith('h1', { color: 'blue' }),
+      );
+      expect(api.createHighlight).not.toHaveBeenCalled();
+    });
+
+    it('löscht eine nackte Markierung sofort, ohne Rückfrage und ohne einen Chat anzurühren', async () => {
+      await openMenu();
+      fireEvent.click(screen.getByTestId('popup-delete-highlight'));
+      await waitFor(() => expect(api.deleteHighlight).toHaveBeenCalledWith('h1'));
+      expect(api.deleteChat).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('delete-highlight-dialog')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('popup-delete-highlight')).not.toBeInTheDocument();
+    });
+
+    it('fragt vor dem Löschen einer verknüpften Markierung und nennt nur, was zutrifft', async () => {
+      await openMenu({ ...savedHighlight, chatId: 'c9' });
+      fireEvent.click(screen.getByTestId('popup-delete-highlight'));
+      const dialog = await screen.findByTestId('delete-highlight-dialog');
+      expect(dialog).toHaveTextContent('Delete highlight?');
+      expect(dialog).toHaveTextContent('The linked chat stays.');
+      expect(dialog).not.toHaveTextContent('along with its note');
+      expect(api.deleteHighlight).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('confirm-delete-highlight'));
+      await waitFor(() => expect(api.deleteHighlight).toHaveBeenCalledWith('h1'));
+      expect(screen.queryByTestId('delete-highlight-dialog')).not.toBeInTheDocument();
+    });
+
+    it('Abbrechen im Dialog löscht nichts', async () => {
+      await openMenu({ ...savedHighlight, chatId: 'c9' });
+      fireEvent.click(screen.getByTestId('popup-delete-highlight'));
+      await screen.findByTestId('delete-highlight-dialog');
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByTestId('delete-highlight-dialog')).not.toBeInTheDocument();
+      expect(api.deleteHighlight).not.toHaveBeenCalled();
+    });
+
+    it('zeigt "Open linked chat" statt "Open as new chat" bei verknüpftem Branch und öffnet ihn', async () => {
       await openMenu({ ...savedHighlight, chatId: 'c9' });
       const linkedDetail: ChatDetail = {
         ...rootChat, id: 'c9', title: 'Linked branch', messages: [], children: [],
       };
       vi.mocked(api.getChat).mockResolvedValue(linkedDetail);
-      fireEvent.click(screen.getByText(/open linked chat/i));
+      expect(screen.queryByTestId('popup-open-child-chat')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('popup-open-linked-chat'));
       await waitFor(() => expect(api.getChat).toHaveBeenCalledWith('c9'));
       // The request resolving is not the chat being on screen — the slow CI
       // runners render it a tick later (release runs 2026-11-02/03).
       await screen.findByTestId('chat-textarea');
     });
 
-    it('versteckt "Open linked chat" bei unverknüpften Highlights', async () => {
+    it('bietet "Open as new chat" bei unverknüpften Highlights und verknüpft DIESE Markierung', async () => {
       await openMenu();
-      expect(screen.queryByText(/open linked chat/i)).not.toBeInTheDocument();
+      expect(screen.queryByTestId('popup-open-linked-chat')).not.toBeInTheDocument();
+      const branch: Chat = { ...rootChat, id: 'c2', title: 'About: inverse dynamics model', parent_id: 'c1' };
+      vi.mocked(api.createChat).mockResolvedValue(branch);
+      fireEvent.click(screen.getByTestId('popup-open-child-chat'));
+      await waitFor(() => expect(api.updateHighlight).toHaveBeenCalledWith('h1', { chatId: 'c2' }));
+      expect(api.createHighlight).not.toHaveBeenCalled();
     });
   });
 });
@@ -496,7 +587,7 @@ describe('App — Highlights-Drawer (mockup-highlights-overview.html, Variante A
     expect(screen.queryByTestId('highlights-drawer')).not.toBeInTheDocument();
   });
 
-  it('Rechtsklick auf eine Drawer-Karte öffnet das Aktions-Menü', async () => {
+  it('Rechtsklick auf eine Drawer-Karte öffnet das Popup der Markierung', async () => {
     vi.mocked(api.listTreeHighlights).mockResolvedValue([
       {
         kind: 'pdf', id: 'h1', color: 'yellow', text: 'inverse dynamics model',
@@ -513,9 +604,9 @@ describe('App — Highlights-Drawer (mockup-highlights-overview.html, Variante A
 
     fireEvent.contextMenu(await screen.findByText('PDF · p. 2'), { clientX: 40, clientY: 50 });
     await waitFor(() =>
-      expect(screen.getByTestId('highlight-actions-menu')).toBeInTheDocument(),
+      expect(screen.getByTestId('popup-delete-highlight')).toBeInTheDocument(),
     );
-    expect(screen.getByText(/delete highlight/i)).toBeInTheDocument();
+    expect(screen.getByTestId('popup-open-child-chat')).toBeInTheDocument();
   });
 
   it('Klick auf eine PDF-Karte scrollt das PDF zum Highlight; der Drawer bleibt offen', async () => {

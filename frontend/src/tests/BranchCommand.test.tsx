@@ -45,7 +45,7 @@ describe('/branch topic branch', () => {
 
     // The topic travels verbatim, and it lands under the chat the user stands
     // in — variant A of the mockup, the default.
-    await waitFor(() => expect(onOpenTopicBranch).toHaveBeenCalledWith('positional encodings', 'c-current'));
+    await waitFor(() => expect(onOpenTopicBranch).toHaveBeenCalledWith('positional encodings', 'c-current', []));
     expect(defaultProps.onSendMessage).not.toHaveBeenCalled();
     expect(textarea).toHaveValue('');
   });
@@ -162,7 +162,7 @@ describe('/branch topic branch', () => {
       expect(screen.getByTestId('branch-chip')).toHaveTextContent('Attention Is All You Need');
 
       fireEvent.keyDown(screen.getByPlaceholderText(/Ask anything/i), { key: 'Enter', shiftKey: false });
-      await waitFor(() => expect(onOpenTopicBranch).toHaveBeenCalledWith('positional encodings', 'c-root'));
+      await waitFor(() => expect(onOpenTopicBranch).toHaveBeenCalledWith('positional encodings', 'c-root', []));
     });
 
     it('forgets a chosen target once the command is gone', () => {

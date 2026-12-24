@@ -32,7 +32,9 @@ Filing and pinning are **mutually exclusive** — they answer the same question
 (where does this tree live), so filing clears the pin and pinning unfiles.
 Only the positive gesture clears the other: taking a chat out of a category
 does not unpin it, and unpinning does not unfile it.
-Deleting a category frees its chats, never deletes them.
+Deleting a category frees its chats, never deletes them. A category is created from
+the **"New category" row** at the top of the sidebar (above Pinned; a chat dropped on
+it is filed as the category is named) or from a chat's "Move to category" menu.
 _Avoid_: folder, tag, label, project
 
 **Abandoned chat**:
@@ -52,8 +54,10 @@ reflow), a **transcript highlight** (in a YouTube transcript block, anchored by
 offsets plus the block's `start_seconds` — read from the block, never chosen), and a
 **chapter highlight** (offsets into the Video overview text the chapter list renders;
 `transcript_highlights.source` separates the last two). One gesture on every surface:
-clicking an existing highlight opens the recolor/delete actions menu — the linked
-chat is a menu item, never the click itself (parity decision 2026-09-10).
+clicking an existing highlight opens the selection popup for that mark — definition,
+colors, note, quote, branch, with the trash in the header; the linked chat is a
+button in it, never the click itself (parity decision 2026-09-10; popup instead of
+the small actions menu since ADR-0017, 2026-11-20).
 _Avoid_: annotation, marking, Markierung, mark (UI shorthand for the video kinds)
 
 **Ask in chat**:
@@ -132,6 +136,15 @@ A user-editable name attached to one of the five highlight colors (e.g. "Importa
 "Question"), renamed inline in the right-click menu.
 _Avoid_: tag, category
 
+**Note**:
+Text the reader writes in their own words — either on a highlight (one per highlight,
+written in the selection popup right after the color pick; ADR-0015) or freely in a
+chat with `/note`, where it is anchored after the last message of the moment and drawn
+as a line between the bubbles. Notes are never sent to the model. The highlights drawer
+shows a highlight's note under its quote; the **notes view** (sidebar note button) is
+one page with every note of every tree, grouped by tree.
+_Avoid_: comment, annotation, memo
+
 **Highlight kind**:
 The color (and thus color label) of the highlight a branch was opened from — carried
 into the chat tree as `highlight_color` and shown as the color bar on the left edge of
@@ -154,11 +167,84 @@ revisits.
 _Avoid_: gist (that's `summary_display.gist`, the context banner's), summary, result
 
 **Kind filter**:
-The chip row above the mind map — "All" plus one chip per highlight kind that occurs,
-multi-select, stored per tree in `localStorage`. Filtered-out branches fade, they never
+The highlight-kind lens of the mind map — since 2026-12-05 a menu under the *Marks*
+chip of the map header (before: a chip row) — "All" plus one entry per highlight kind
+that occurs, multi-select, stored per tree in `localStorage`. Filtered-out branches fade, they never
 disappear: hiding intermediate nodes would break the tree into floating islands.
 The highlights drawer wears the same chips.
 _Avoid_: lens switch, colour-by (that switch was dropped)
+
+**Learning coach** (Lern-Coach):
+The chat column on the right of the mind map whose context is the learner's own
+questions and the tree's outcomes — never the paper (ADR-0020). Three fixed chips
+(*Where was I unsure?*, *Which thinking patterns do I learn here?*, *How do I learn
+better?*) plus a free field; every answer is a sentence, cards citing the learner's
+questions, a sentence, action pills. Answers are stored per tree in `coach_messages`;
+a chip with an answer shows it again without a model call, "Ask again" asks afresh.
+_Avoid_: tutor, assistant (that's the paper's answer), summary
+
+**Cross link** (Verbindung):
+An arc between two branches of one tree with a relation as its label ("HJ needs the
+Jacobian for …"), stored in `links` as confirmed or rejected. Proposed by one model
+call on "Suggest more", dashed until the reader confirms (solid) or rejects (never
+proposed again). A layer over the tree, switched per tree by the *Links* chip; tree
+edges keep their own texts. Never a parent–child pair.
+_Avoid_: edge (that's a tree edge), relation (the label, not the link)
+
+**Chosen card** (gewählte Karte):
+The card a first click on the mind map picked (ADR-0020, mockup §16 A): ring and lit
+path move to it, its path to the root, its children and its link partners stay bright
+while the rest fades, its cross links show, and its footer carries the *door* — a
+small framed arrow. A second click, the door or Enter opens the chat; Escape or a
+click on the canvas lets go. Never persisted; a running review round wins over it.
+_Avoid_: selected node (React Flow's own selection, unused), active card (that is the
+open chat's card, which the choice borrows the ring from)
+
+**Review round** (Wiederholungsrunde):
+Walking the due branches of a tree one by one: under each card the learner's own
+question from an earlier evening, a field, a claims-based verdict and the next due
+date (1, 3 or 7 days, `reviews` table). Never starts by itself — only the *Test
+knowledge* chip or the coach's pill opens one; while nothing is due yet it walks the
+never-reviewed branches. Everything but the current card fades.
+_Avoid_: quiz (the verdict is a comparison with the learner's own past answer, not
+a test set), flashcards, streak
+
+**Map header**:
+The chip row above the mind map (ADR-0020, §08 A): *Marks* (a menu chip holding the
+kind filter), *Links*, *Test knowledge*, *Learning coach* — four equal chips on the
+left, nothing on the right but the "Suggest more" pill while links are on.
+_Avoid_: toolbar, filter bar (that was the old chip row)
+
+**Lit path**:
+The mind-map lines drawn in the theme's accent: every edge from the root down to the open
+branch, plus the edges from the open branch to its direct children (2026-11-21 — a parent
+with many branches showed only the way up, so its own children's lines were lost in the
+dim tree). Direct children only, never the whole subtree. Lines only, cards never
+(`litEdgeTargets` in `components/MindMap`).
+_Avoid_: selected edges, active path (that is the keyboard's focus path)
+
+**Bookmark** (Lesezeichen):
+The one spot per chat tree where the learner stopped, set by dragging the bookmark
+symbol from a column head onto the place — between two messages, onto a PDF or HTML
+paragraph, after a transcript block — with a note typed right there (ADR-0022,
+`bookmarks` table: kind chat | pdf | html | video, anchor, note). Every open of the
+tree rolls to it, flashes it and shows the **bookmark card** until the learner checks
+it off; a second drop moves it. The symbol is filled in every head of the tree.
+_Avoid_: pin (that's the sidebar's pinned chat), favorite, last position (the learner
+sets it, the app does not guess), resume point
+
+**Bookmark card** (Lesezeichen-Karte):
+The card that greets the learner at the bookmark — the same card in the chat and on
+a page: the note, three short coach lines computed in code (last day's question
+count and span, the last question, the branches of the last session to test) and
+the pills "Test knowledge n" (opens the learning map with a review round over those
+branches) and "Done" (removes the bookmark everywhere). At the drop the card opens
+at once with the note FIELD and one pill "Save"; saving (Enter or the pill) folds
+the card to the bare symbol, and a click on the symbol or the next open unfolds it
+with the note as a read-only line. The chevron in the head folds it; there is no
+check. It asks no question itself — reviews run on the map only. Never shows a
+time of day.
+_Avoid_: welcome card, summary (the coach's answer is a summary; this is a doorstep)
 
 **Source**:
 The one external document a chat tree is about, bound to the tree's root — today either
@@ -339,9 +425,21 @@ The 32k context window Syflo writes into every local model it pulls (Ollama
 `/api/create` with `num_ctx`), and the window it reads back from `/api/ps` once
 the model is loaded (`ollama_context_length:<model>` in settings). The budget a
 prompt is sized against comes from that stored value — never from an environment
-variable alone, because the npm install does not start Ollama and the daemon's
-default cuts a paper off silently.
+variable alone: the daemon's default cuts a paper off silently, and until
+ADR-0014 the npm install never started Ollama at all (a foreign daemon still
+keeps its owner's environment).
 _Avoid_: env window, OLLAMA_CONTEXT_LENGTH as the source of truth
+
+**Managed daemon**:
+The Ollama that Syflo starts itself when the chosen provider is `ollama`
+(ADR-0014): port checked first, binary found on the PATH or at the installers'
+places, stopped on exit only if Syflo started it. A daemon found running is
+*foreign* — used, never stopped. The launchers ask the backend to shut down by
+closing its stdin pipe, so the daemon ends with the app on every platform and
+even when the launcher dies. Logged as one `[ollama] …` line; the daemon's own
+output goes to `ollama.log` beside the database.
+_Avoid_: auto-install, "start it yourself" as the only answer, killing a daemon
+Syflo did not start
 
 **Retired model**:
 A model its provider has shut off. `RETIRED_MODELS` (`backend/database.js`) is the
@@ -406,6 +504,15 @@ and the next question may replace them in place. Also the reason such a branch s
 no outcome line.
 _Avoid_: error message (it's a state, not text from anyone), placeholder
 
+**Ask differently** (`reask`):
+Rewording the chat's LAST question in its own bubble and answering it again;
+the old answer and the old pair's chat highlights are replaced, the question
+keeps its id and position (ADR-0017, `design/mockup-ask-again.html`). Only
+the last question, never while an answer is being written — earlier questions
+are reworded by opening a branch.
+_Avoid_: edit message (the answer goes with it), regenerate (same wording),
+retry (that's for failures)
+
 **Thinking quote**:
 An entry of the curated quote pool (`frontend/src/components/ChatArea/quotes.json`)
 rotated in the thinking indicator while a reply is pending — each line is a 50/50
@@ -422,7 +529,36 @@ User-authored free text, managed in Settings, injected into the system prompt of
 chat reply (and its warm-up). Global — one text for all chat trees — and switchable
 on/off without deleting the text. Does not apply to Explain, chat titles, chat
 summaries, or the Video overview including its continuation rounds (2026-09-04).
+Travels twice in the prompt (instruction sandwich, 2026-08-09): once up front in the
+system block, once as a reminder directly before the question — and after every web
+search a third time, behind the tool results together with the quoted question
+(2026-12-04: the search round had pushed the reminder into the middle, and the
+"rewrite my message" block landed at the end of the answer).
 _Avoid_: persona, personalization, system prompt (that's the whole assembled prompt)
+
+**Question correction** (`correction`):
+With the switch on (Settings → Language), every question is rewritten in natural
+wording of the App language BEFORE it is sent (ADR-0019,
+`design/mockup-german-correction.html`): the corrected text IS the question — in the
+bubble, in the prompt, in the question navigation — and the learning part (what the
+user typed, one note, up to four new words with article, plural and meaning) is the
+**correction card** under the bubble. One extra model call per question, before the
+answer; while it runs the row under the bubble carries a ring. No card when there is
+nothing to learn, no error when the call fails — the question then goes out as typed.
+Follows the App language; there is no target language of its own. Replaces the old
+"correct my German" custom instruction.
+_Avoid_: grammar check (it rewords, it does not list errors), translation (a question
+in another language is sent unchanged), proofreading
+
+**Progress edge**:
+The slim row under the PDF toolbar and under the chat header whose bottom edge is a
+progress bar (ADR-0016): the row names where the reader is (parent › current section,
+"3 / 8"), the edge has one segment per top-level item filled up to the reading
+position. Clicking the row opens the list of items as a menu, clicking a segment jumps
+to its item. In the PDF pane the items are the paper's **sections** (its PDF
+bookmarks); in the chat column they are the chat's **questions**. Hidden when there is
+nothing to list.
+_Avoid_: outline chip (that is the HTML source's control), table of contents, breadcrumb
 
 **Mockup**:
 A standalone HTML page that proposes new UI before any of it is implemented. Anything

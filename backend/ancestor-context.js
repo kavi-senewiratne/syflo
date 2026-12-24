@@ -13,6 +13,7 @@
 
 const { getLLMClient, noThinkExtras } = require('./llm');
 const { recordUsage } = require('./usage');
+const { detectLanguage, LANGUAGE_NAMES } = require('./continuation');
 
 // Target length of a node summary (prompt instruction, not a hard cap).
 const SUMMARY_WORD_TARGET = 120;
@@ -127,7 +128,7 @@ async function ensureChatSummary(db, chatId, { allowStale = false, getClient = g
           'wherever the conversation does. Write all strings in the language of the ' +
           'conversation you are summarizing (a German conversation gets a German summary).',
       },
-      { role: 'user', content: transcript },
+      { role: 'user', content: withSummaryLanguage(transcript) },
       ],
     });
   } catch (err) {
@@ -157,6 +158,27 @@ async function ensureChatSummary(db, chatId, { allowStale = false, getClient = g
     'UPDATE chats SET summary = ?, summary_display = ?, summary_last_message_id = ? WHERE id = ?'
   ).run(summary, display ? JSON.stringify(display) : null, lastId, chatId);
   return summary;
+}
+
+// The system line above ("a German conversation gets a German summary") was
+// not enough for gemma4:12b: an all-German chat got an English summary, which
+// then sat in every branch's context and pulled the next answer into English
+// (user report 2026-11-22). Same lever as the overview and the continuation:
+// name the language next to the text, first and last thing in the user turn,
+// the prefix written IN the target language. Nothing is added without a clear
+// signal; the prefix is prompt copy, not code.
+const SUMMARY_LANGUAGE_PREFIX = {
+  de: '[Diese Unterhaltung ist deutsch: schreibe gist, points und summary AUSSCHLIESSLICH ' +
+    'auf Deutsch.]',
+  en: '[This conversation is in English: write gist, points and summary ONLY in English.]',
+};
+function withSummaryLanguage(transcript) {
+  const language = detectLanguage(transcript);
+  const name = LANGUAGE_NAMES[language];
+  if (!name) return transcript;
+  return `${SUMMARY_LANGUAGE_PREFIX[language]}\n\n${transcript}\n\n` +
+    `[Write every string — gist, points and summary — in ${name}, the language of this ` +
+    'conversation. Quoted terms stay as written.]';
 }
 
 /**

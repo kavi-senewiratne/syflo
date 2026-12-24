@@ -5,6 +5,10 @@
  * responds with { text }. The actual recognition is done by the lazily
  * started local whisper-server (see whisper.js, ADR-0004).
  *
+ * POST /api/transcribe/warm — starts the whisper-server without audio.
+ * The composer calls it the moment a dictation starts, so the cold start
+ * runs while the user is still speaking (2026-11-22).
+ *
  * options.manager is injectable for tests (same pattern as
  * options.system / options.messages in server.js).
  */
@@ -60,6 +64,19 @@ module.exports = (options = {}) => {
       }
       console.error('[transcribe]', err.message);
       res.status(502).json({ error: `Transcription failed: ${err.message}` });
+    }
+  });
+
+  router.post('/warm', async (_req, res) => {
+    try {
+      await manager.warm();
+      res.status(204).end();
+    } catch (err) {
+      if (err instanceof WhisperSetupError) {
+        return res.status(503).json({ error: err.message });
+      }
+      console.error('[transcribe] warm', err.message);
+      res.status(502).json({ error: `Whisper start failed: ${err.message}` });
     }
   });
 

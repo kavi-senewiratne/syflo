@@ -257,13 +257,14 @@ var module, exports;
  * is the only peer.
  *
  * Page -> parent:  ready | outline { sections:[{level,heading}] }
- *   | selection { text, anchor, rect } | selection-cleared
+ *   | selection { text, anchor, rect } | selection-cleared | pointer-down
  *   | highlight-click { id, rect } | section { heading, index }
  *   | highlights-painted { resolved:[id], missing:[id] }
- *   | anchor-not-found { anchor } | open-link { url }
+ *   | anchor-not-found { anchor } | anchor-in-view { id, rects } | open-link { url }
  * Parent -> page (only from window.parent AND with the matching token):
  *   set-highlights { highlights:[{id,color,anchor}] } | scroll-to-anchor { anchor }
- *   | scroll-to-section { index } | clear-selection | hello
+ *   | jump-to-anchor { id, anchor } | scroll-to-section { index }
+ *   | clear-selection | hello
  */
 (function () {
   var script = document.currentScript;
@@ -501,6 +502,10 @@ var module, exports;
     hadSelection = true;
     post('selection', { text: anchor.exact, anchor: anchor, rect: rectOf(range), section: sectionOf(range.startContainer) });
   }
+  // A mousedown inside the page never reaches the parent document, so the
+  // parent's own click-outside listeners (the selection popup) stay blind to
+  // it; this message is their substitute (user report 2026-12-02).
+  document.addEventListener('mousedown', function () { post('pointer-down', {}); }, true);
   document.addEventListener('mouseup', function () { setTimeout(reportSelection, 0); }, true);
   document.addEventListener('keyup', function (e) {
     if (e.shiftKey || /^Arrow|^Home$|^End$|^Page/.test(e.key || '')) setTimeout(reportSelection, 0);
@@ -561,9 +566,253 @@ var module, exports;
     }
   }, true);
 
+  // ---- jump: scroll, stand still, report the quote's boxes -------------------
+  // The hand-off from the chat (the thread, jumpThread.ts) and the glow
+  // (flashGlow.ts) are drawn by Syflo OVER the frame, the same way the PDF
+  // and the chat get them — a cross-origin page cannot be measured from
+  // outside, so the page scrolls, waits until it stands still and reports
+  // the quote's text boxes in its own viewport coordinates. The page itself
+  // paints no flash: the old in-page tint (`scroll-to-anchor`) was a flat
+  // yellow block, unlike every other source (user report 2026-12-02).
+  var FORMULA = 'mjx-container,math,.katex';
+
+  // One box per text node of the range, cut at the range's ends and to the
+  // viewport. Range.getClientRects would also list the block boxes of fully
+  // contained elements (a whole <p> as one page-wide box). A formula is one
+  // box: its glyphs are SVG paths or many tiny spans, not text.
+  function textRects(range) {
+    var out = [];
+    var W = window.innerWidth || 0, H = window.innerHeight || 0;
+    function push(rects) {
+      for (var i = 0; i < rects.length; i++) {
+        var r = rects[i];
+        var left = Math.max(0, r.left), top = Math.max(0, r.top);
+        var right = Math.min(W, r.right), bottom = Math.min(H, r.bottom);
+        if (right - left > 0.5 && bottom - top > 0.5) out.push({ left: left, top: top, width: right - left, height: bottom - top });
+      }
+    }
+    var root = range.commonAncestorContainer;
+    var walker = document.createTreeWalker(root, 5 /* SHOW_ELEMENT | SHOW_TEXT */, null);
+    var node = walker.currentNode;
+    var skip = null;
+    for (; node; node = walker.nextNode()) {
+      if (skip && skip.contains(node)) continue;
+      if (!range.intersectsNode(node)) continue;
+      if (node.nodeType === 1) {
+        if (node.matches && node.matches(FORMULA)) {
+          skip = node;
+          if (node.getClientRects) push(node.getClientRects());
+        }
+        continue;
+      }
+      if (node.nodeType !== 3) continue;
+      var sub = document.createRange();
+      sub.selectNodeContents(node);
+      if (node === range.startContainer) sub.setStart(node, range.startOffset);
+      if (node === range.endContainer) sub.setEnd(node, range.endOffset);
+      if (!sub.collapsed && typeof sub.getClientRects === 'function') push(sub.getClientRects());
+    }
+    return out;
+  }
+
+  // Three frames without the quote moving, or 2 s at most — the same rule
+  // PdfView and the chat use: no `scrollend`, which never fires when the
+  // quote was in view already and nothing scrolled. Never before 100 ms: a
+  // smooth scroll eases in and stands still for its first two frames
+  // (measured 2026-12-02: 0, 0, 2, 9, 22 px).
+  function whenSettled(range, fn) {
+    var raf = window.requestAnimationFrame
+      ? function (cb) { window.requestAnimationFrame(cb); }
+      : function (cb) { setTimeout(cb, 16); };
+    var started = Date.now();
+    var last = NaN, stable = 0;
+    function tick() {
+      var top = rectOf(range).top;
+      var elapsed = Date.now() - started;
+      if (top === last) stable++; else { stable = 0; last = top; }
+      if ((stable >= 3 && elapsed >= 100) || elapsed > 2000) fn(); else raf(tick);
+    }
+    raf(tick);
+  }
+  var jumpSeq = 0;
+
+  // Reveal, scroll, settle — and aim again while the quote is still out of
+  // view: the page grows under the scroll when a fold just opened and
+  // MathJax typesets the formulas in it (measured 2026-12-02: the quote
+  // ended 840 px below the viewport after one shot). `live` says whether
+  // this jump is still the latest; an abandoned one stops aiming.
+  function jumpTo(range, live, done) {
+    var c = range.startContainer;
+    var el = c.nodeType === 1 ? c : c.parentElement;
+    if (!el) { done(); return; }
+    reveal(el);
+    var attempts = 0;
+    function aim() {
+      if (!live()) return;
+      var scroller = scrollRectToCenter(el, rectOf(range));
+      whenSettled(range, function () {
+        if (!live()) return;
+        if (!inView(rectOf(range), scroller) && ++attempts < 4) aim(); else done();
+      });
+    }
+    aim();
+  }
+
+  // The halo Syflo draws over the frame runs 1.35 s after `anchor-in-view`
+  // (longer with the thread before it). Its boxes are viewport coords of
+  // THAT moment: a scroll during the glow moved the text away under a halo
+  // that stayed put (user report 2026-12-15, "das Ausglühen hat sich mit dem
+  // Scrollen bewegt"). So the quote's boxes are reported again
+  // (`anchor-rects`) on every scroll and resize while the glow can still be
+  // running — once per frame, for GLOW_FOLLOW_MS after the arrival.
+  var GLOW_FOLLOW_MS = 4000;
+  var glowFollow = null; // { id, range, until }
+  var glowFollowQueued = false;
+  function reportGlowRects() {
+    if (!glowFollow || glowFollowQueued) return;
+    if (Date.now() > glowFollow.until) { glowFollow = null; return; }
+    glowFollowQueued = true;
+    var next = window.requestAnimationFrame
+      ? function (cb) { window.requestAnimationFrame(cb); }
+      : function (cb) { setTimeout(cb, 16); };
+    next(function () {
+      glowFollowQueued = false;
+      if (!glowFollow) return;
+      post('anchor-rects', { id: glowFollow.id, rects: textRects(glowFollow.range) });
+    });
+  }
+  window.addEventListener('scroll', reportGlowRects, { passive: true, capture: true });
+  window.addEventListener('resize', reportGlowRects);
+
+  // ---- bookmark (ADR-0022) ----------------------------------------------------
+  // The learner's place in the page: the gap BEFORE or AFTER a block, kept as
+  // a quote anchor on that block's text (`side` says which edge). The page
+  // paints nothing — Syflo draws the mark, the note and the card over the
+  // frame at the rect reported here, and asks again on every scroll.
+  var BLOCK = 'p,li,h1,h2,h3,h4,h5,h6,pre,blockquote,table,figure,dd,dt';
+  var BOOKMARK_EXACT = 120;
+  var bookmark = null; // { anchor: {exact,prefix,suffix}, side: 'before'|'after' }
+
+  function blockOf(node) {
+    var el = node && node.nodeType === 1 ? node : node ? node.parentElement : null;
+    if (!el) return null;
+    if (el.closest(NOT_TEXT)) return null;
+    return el.closest(BLOCK) || el;
+  }
+  // The block at the point, else the block nearest to it (the pointer sits in
+  // a margin or in the gap between two blocks).
+  function blockAt(x, y) {
+    var el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+    var hit = el ? blockOf(el) : null;
+    if (hit && hit !== document.body && hit !== document.documentElement) return hit;
+    var all = document.querySelectorAll(BLOCK);
+    var best = null, bestD = Infinity;
+    for (var i = 0; i < all.length; i++) {
+      var b = all[i];
+      if (b.closest(NOT_TEXT)) continue;
+      var r = b.getBoundingClientRect();
+      var d = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+      if (d < bestD) { bestD = d; best = b; }
+    }
+    return best;
+  }
+  function anchorOfBlock(block) {
+    var range = document.createRange();
+    range.selectNodeContents(block);
+    var a = A.createAnchor(range);
+    if (!a.exact) return null;
+    // A short quote resolves as well as the whole paragraph and stores small.
+    if (a.exact.length > BOOKMARK_EXACT) {
+      var rest = a.exact.slice(BOOKMARK_EXACT);
+      a = { exact: a.exact.slice(0, BOOKMARK_EXACT), prefix: a.prefix, suffix: (rest + a.suffix).slice(0, a.prefix.length || 32) };
+    }
+    return a;
+  }
+  function lineRect(block, side) {
+    var r = block.getBoundingClientRect();
+    return { left: r.left, top: side === 'before' ? r.top : r.bottom, width: r.width, height: 0 };
+  }
+  function bookmarkBlock() {
+    if (!bookmark) return null;
+    var range = A.resolveAnchor(document.body, bookmark.anchor);
+    return range ? blockOf(range.startContainer) : null;
+  }
+  function bookmarkRect() {
+    var b = bookmarkBlock();
+    return b ? lineRect(b, bookmark.side) : null;
+  }
+  var rectTimer = null;
+  function reportBookmarkRect() {
+    if (!bookmark) return;
+    if (rectTimer) return;
+    rectTimer = setTimeout(function () {
+      rectTimer = null;
+      if (!bookmark) return;
+      post('bookmark-rect', { rect: bookmarkRect() });
+    }, 50);
+  }
+  window.addEventListener('scroll', reportBookmarkRect, { passive: true, capture: true });
+  window.addEventListener('resize', reportBookmarkRect);
+
   // ---- commands ---------------------------------------------------------------
+  // The nearest ancestor that scrolls, else the document. `scrollIntoView`
+  // is NOT used: in the sandboxed cross-origin frame it is a no-op in
+  // Chromium (measured 2026-12-02: scrollY stayed 0 after instant and smooth
+  // calls, while scrollTo moved the page) — so the jump never arrived and
+  // the quote glowed off-screen.
+  function scrollerOf(el) {
+    for (var e = el; e && e !== document.body; e = e.parentElement) {
+      var o = getComputedStyle(e).overflowY;
+      if ((o === 'auto' || o === 'scroll') && e.scrollHeight > e.clientHeight) return e;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function scrollTo(scroller, top) {
+    top = Math.max(0, top);
+    if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: top, behavior: 'smooth' });
+    else scroller.scrollTop = top;
+  }
+  // The scroller's window, in viewport coordinates.
+  function viewOf(scroller) {
+    if (scroller === document.scrollingElement || scroller === document.documentElement) {
+      var h = window.innerHeight || 0;
+      return { top: 0, bottom: h, height: h };
+    }
+    var b = scroller.getBoundingClientRect();
+    return { top: b.top, bottom: b.top + scroller.clientHeight, height: scroller.clientHeight };
+  }
+  // `block: 'center'` — the box's middle at the scroller's middle.
+  function scrollRectToCenter(el, rect) {
+    var scroller = scrollerOf(el);
+    var v = viewOf(scroller);
+    scrollTo(scroller, scroller.scrollTop + (rect.top - v.top) - (v.height - rect.height) / 2);
+    return scroller;
+  }
+  function inView(rect, scroller) {
+    var v = viewOf(scroller);
+    // A quote taller than the window counts once its top is at the top.
+    return rect.top >= v.top - 1 && (rect.bottom <= v.bottom + 1 || rect.top <= v.top + 1);
+  }
   function scrollEl(el) {
-    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (el) scrollRectToCenter(el, el.getBoundingClientRect());
+  }
+  // A quote inside a closed <details> (or a `hidden="until-found"` block)
+  // has boxes but no pixels: the lecture pages fold their levels that way
+  // ("Tiefe: Nur Überblick"), and a jump there measured and glowed a spot
+  // that showed another section (2026-12-02). Open the fold first — the
+  // same thing the browser's find-in-page does.
+  function reveal(el) {
+    for (var e = el; e; e = e.parentElement) {
+      if (e.tagName === 'DETAILS' && !e.open) e.open = true;
+      if (e.getAttribute && e.getAttribute('hidden') === 'until-found') e.removeAttribute('hidden');
+    }
+  }
+  function scrollRange(range) {
+    var c = range.startContainer;
+    var el = c.nodeType === 1 ? c : c.parentElement;
+    if (!el) return;
+    reveal(el);
+    scrollRectToCenter(el, rectOf(range));
   }
 
   var commands = {
@@ -574,17 +823,58 @@ var module, exports;
     'scroll-to-anchor': function (d) {
       var range = A.resolveAnchor(document.body, d.anchor);
       if (!range) { post('anchor-not-found', { anchor: d.anchor }); return; }
-      var c = range.startContainer;
-      scrollEl(c.nodeType === 1 ? c : c.parentElement);
+      scrollRange(range);
       flash(range);
+    },
+    'jump-to-anchor': function (d) {
+      var range = A.resolveAnchor(document.body, d.anchor);
+      if (!range) { post('anchor-not-found', { anchor: d.anchor }); return; }
+      var seq = ++jumpSeq;
+      glowFollow = null;
+      // A newer jump takes over while this one is still scrolling.
+      var live = function () { return seq === jumpSeq; };
+      jumpTo(range, live, function () {
+        var id = String(d.id || '');
+        glowFollow = { id: id, range: range, until: Date.now() + GLOW_FOLLOW_MS };
+        post('anchor-in-view', { id: id, rects: textRects(range) });
+      });
     },
     'scroll-to-section': function (d) {
       var h = headings()[d.index];
-      if (h && h.el.scrollIntoView) h.el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      if (h) {
+        var scroller = scrollerOf(h.el);
+        scrollTo(scroller, scroller.scrollTop + h.el.getBoundingClientRect().top - viewOf(scroller).top);
+      }
     },
     'clear-selection': function () {
       if (window.getSelection) window.getSelection().removeAllRanges();
       hadSelection = false;
+    },
+    // Where would the bookmark land at this point (iframe viewport coords)?
+    'probe-bookmark': function (d) {
+      var x = Number(d.x) || 0, y = Number(d.y) || 0;
+      var block = blockAt(x, y);
+      var anchor = block ? anchorOfBlock(block) : null;
+      if (!block || !anchor) { post('bookmark-probe', { x: x, y: y, anchor: null, rect: null }); return; }
+      var r = block.getBoundingClientRect();
+      var side = y < (r.top + r.bottom) / 2 ? 'before' : 'after';
+      post('bookmark-probe', { x: x, y: y, anchor: { anchor: anchor, side: side }, rect: lineRect(block, side) });
+    },
+    'set-bookmark': function (d) {
+      var a = d.anchor && typeof d.anchor === 'object' ? d.anchor : null;
+      bookmark = a && a.anchor ? { anchor: a.anchor, side: a.side === 'before' ? 'before' : 'after' } : null;
+      post('bookmark-rect', { rect: bookmark ? bookmarkRect() : null });
+    },
+    'jump-to-bookmark': function (d) {
+      var block = bookmarkBlock();
+      if (!block) { post('bookmark-not-found', {}); return; }
+      var range = document.createRange();
+      range.selectNodeContents(block);
+      var seq = ++jumpSeq;
+      var live = function () { return seq === jumpSeq; };
+      jumpTo(range, live, function () {
+        post('bookmark-in-view', { id: String(d.id || ''), rect: lineRect(block, bookmark ? bookmark.side : 'after') });
+      });
     },
     hello: function () { announce(); },
   };
@@ -602,7 +892,10 @@ var module, exports;
   function watchDom() {
     if (typeof MutationObserver !== 'function') return;
     observer = new MutationObserver(function () {
-      if (painting || !current.length) return;
+      if (painting) return;
+      // The page grew or moved under the bookmark (MathJax, a fold): say where it is now.
+      reportBookmarkRect();
+      if (!current.length) return;
       clearTimeout(repaintTimer);
       repaintTimer = setTimeout(paint, 250);
     });

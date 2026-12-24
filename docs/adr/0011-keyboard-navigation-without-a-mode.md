@@ -211,6 +211,45 @@ YouTube player itself has the focus — after the reader clicks Play inside it �
 every key belongs to that cross-origin frame, Escape included. A click anywhere
 in the app hands the keyboard back.
 
+## Revised for long answers (2026-12-02)
+
+Two user reports with pictures, both in the chat column, both decided on
+`design/mockup-keyboard-ring.html` (§01 A, §02 A).
+
+- **A ring around nothing.** Under the last question sits "Ask differently",
+  a pill at `opacity: 0` until the mouse hovers or the button has DOM focus.
+  The ring gives neither — it is an overlay — so the keyboard stopped on an
+  empty outline. The pill now also shows under `data-focus-ring`, the marker
+  the hook paints on the ringed item (`data-[focus-ring]:opacity-100`), and
+  `↵` on it opens the editor like a click. Rejected: skipping invisible items
+  (B) — "Ask differently" would then exist for the mouse only.
+- **`↓` / `↑` page through an item taller than its window.** A 3633 px answer
+  in a 569 px transcript showed its first screen, and the next `↓` jumped to
+  the question stepper; the rest of the answer was unreachable. Now a press on
+  a tall item (`> 0.9 ×` the scroller's height) scrolls the scroller by `0.8 ×`
+  its height — a page with an overlap — and the ring stays; only once the far
+  edge is in sight (within `scroll-margin`) does the ring move on. Measured:
+  7 presses through the answer, the 8th leaves it. Arriving from below (`↑` off
+  the stepper) lands on the END of the item, so reading backwards continues
+  from where the eye is. A re-render on the same item — a streaming answer, a
+  ticking clock — no longer re-lands it on its first screen: landing happens
+  only when the ring ARRIVES (`paintedFor`). Rejected: Page Up/Down as a
+  second key (B — a key nobody is told about), and every paragraph as its own
+  item (C — the ring would crawl, and the DOM would carry an item per `<p>`).
+- **A nested item inside a tall one walks with the page.** A branch link in a
+  long answer is an item of its own and comes AFTER the answer in reading order,
+  so leaving the answer at its end pulled the ring 1761 px back up to the link
+  (measured). `↓` / `↑` now walk what is on the screen: the next nested item
+  that is fully on screen AND new since the last page turn (`lastTurn` — an
+  item that was fully visible before the turn was walkable then and is not
+  offered again), otherwise a page of the host; from the nested item `↓`
+  turns the host's page and puts the ring back on the host without re-landing;
+  and leaving the host skips its nested rows. Arriving from outside onto a
+  nested item that is off screen lands on the host instead (`↑` off the
+  stepper shows the end of the answer, not a link in its middle). Measured in
+  the running app: down — 2 pages, the link, 5 pages, the stepper; up — the
+  end, 4 pages, the link, 3 pages, "Ask differently".
+
 ## Considered options
 
 - **A modal navigation mode** (the original proposal) — arrow keys reinterpreted

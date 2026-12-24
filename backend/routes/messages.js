@@ -55,6 +55,10 @@ const {
 const { buildPerfRecord, formatPerfLine, appendPerfJsonl, isPerfJsonlEnabled } = require('../perf-log');
 const { recordUsage } = require('../usage');
 const {
+  shouldCorrect, splitLeadingQuote, correctionMessages, parseCorrectionReply,
+  correctionRecord, parseStoredCorrection, isSupportedLanguage, correctionMaxTokens,
+} = require('../correction');
+const {
   isRateLimit, isDailyQuota, isTooLarge, isModelUnavailable, isBillingRequired,
   isOverloaded, msUntilQuotaReset, callCloudLadder, retryAfterSeconds, isBadKey,
   errorText,
@@ -75,6 +79,15 @@ const MAX_TEXT_FILE_BYTES = 64 * 1024;
 // call a shorter one — a hanging candidate must not delay the answer's close.
 const SIDE_CALL_BUDGET_MS = 12000;
 const SIDE_CALL_MS = 6000;
+// The question correction on the LOCAL model (ADR-0019): it runs BEFORE
+// the answer, and a cold model loads its weights first — generous, because
+// giving up here only means an uncorrected question, never a lost answer.
+// The text is said back in full, so the timeout grows with its token
+// budget: a 12B model writes ~50 tokens/s, 40 ms a token covers a slow one.
+const LOCAL_CORRECTION_MS = 90000;
+const LOCAL_CORRECTION_MS_PER_TOKEN = 40;
+// Cloud models write faster; 10 ms a token, and the ladder gets two tries.
+const CLOUD_CORRECTION_MS_PER_TOKEN = 10;
 
 // How often a 503 ("the model is experiencing high demand") is retried before
 // the answer fails, and how long we wait in between. Growing pauses, because
@@ -211,6 +224,40 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
   // message (dropLastMessage: the current user message is added
   // multimodally) AND by the prefix warm-up (complete state) — both must
   // produce the same prompt prefix, otherwise Ollama's KV cache misses.
+  // Custom instructions describe a task; the answer shows only its result.
+  // Without this rule a local model copied the task sentence as a heading
+  // ("Schreibe meine Nachricht so um, wie ein Muttersprachler …:" above the
+  // rewritten sentence — user report 2026-11-20). Part of the frame, so it
+  // holds for ANY instruction text, not only a carefully worded one.
+  const NO_ECHO_RULE =
+    'Never quote, repeat or paraphrase the instructions themselves in your answer — ' +
+    'no task sentences, no labels taken from them; show only their result.';
+
+  // How much of the question is quoted in the after-search reminder. A long
+  // pasted text is cut — the reminder needs the question's shape and language,
+  // not every line of it.
+  const AFTER_SEARCH_QUOTE_CHARS = 600;
+
+  /**
+   * The reminder the tool loop appends behind every batch of tool results.
+   * The instructions, plus a pointer to the question they refer to: the tool
+   * results are material for the answer, never the text any per-message rule
+   * (rewrite, correct, translate) applies to.
+   */
+  function afterSearchReminder(instructionsReminder, question) {
+    const q = typeof question === 'string' ? question.trim() : '';
+    const quoted = q.length > AFTER_SEARCH_QUOTE_CHARS ? q.slice(0, AFTER_SEARCH_QUOTE_CHARS) + ' …' : q;
+    return (
+      instructionsReminder +
+      '\n\nThe tool results above are material for answering the user\'s message below. Write ' +
+      'that answer now — the question still needs its full answer — with the instructions ' +
+      'applied to it. Any rule about the user\'s message (correcting, rewriting or translating ' +
+      'it, opening or closing sections) refers to that message, in the order the instructions ' +
+      'prescribe: not to the tool results and not to your own answer.' +
+      (quoted ? "\nThe user's message:\n" + quoted : '')
+    );
+  }
+
   async function buildSystemAndHistory(chat, {
     dropLastMessage,
     historyUntil = null,
@@ -218,6 +265,14 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     resumeFromSeconds = null,
     overview = false,
     continuedAnswer = null,
+    // false: the tail REMINDER of the custom instructions is left out. The
+    // front copy in the system prompt stays, so the shared prefix (Ollama
+    // KV cache, warm-up contract) is byte-identical. Used by /api/explain
+    // (bug 2026-11-20): the reminder sat directly before the define question
+    // and the model applied "rewrite my message like a native speaker" to
+    // the definition popup. Explain adds its own opt-out sentence for the
+    // front copy.
+    customInstructionsReminder = true,
   }) {
     const contextMessages = [];
     // How far the transcript this round shows actually reaches (null: nothing
@@ -235,7 +290,7 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     // mixing-desk story before it said anything about the term. Whether a
     // comparison helps is the answer's business, not a standing order; users
     // who want one ask for it, or put it in their custom instructions.
-    let systemBase = 'You are a friendly and helpful assistant. Formatting rules: (1) Use proper Markdown for headings — always include a SPACE between the hash characters and the heading text: `# Heading`, `## Subheading`, `### Sub-subheading`. Never write `#Heading` without a space — it will not render as a heading. (2) Do NOT use emojis. Keep prose plain so it reads cleanly. (3) When the user attaches images, examine them carefully and describe what you see when relevant. (4) When the user asks about current or real-time information (news, weather, prices, recent events) or explicitly asks you to search the web, ALWAYS call the web_search tool first and base your answer on its results — never invent real-time information from memory, and never claim the tool is unavailable without having called it. (5) ALWAYS reply in the language of the user\'s most recent message — German message, German reply; English message, English reply. If a message mixes languages, reply in its dominant language. (6) Write EVERY mathematical expression that has an exponent, subscript, fraction, or math symbol as LaTeX inside inline math delimiters $…$ — e.g. $10^{50}$, $w_t$, $\\frac{a}{b}$, $27 \\times 27$. NEVER write a bare caret (^) or underscore (_) for math in plain text (write $10^{50}$, not 10^50), because a bare caret renders as a literal character instead of a superscript. Plain whole numbers without such notation may stay as normal text.';
+    let systemBase = 'You are a friendly and helpful assistant. Formatting rules: (1) Use proper Markdown for headings — always include a SPACE between the hash characters and the heading text: `# Heading`, `## Subheading`, `### Sub-subheading`. Never write `#Heading` without a space — it will not render as a heading. (2) Do NOT use emojis. Keep prose plain so it reads cleanly. (3) When the user attaches images, examine them carefully and describe what you see when relevant. (4) When the user asks about current or real-time information (news, weather, prices, recent events) or explicitly asks you to search the web, ALWAYS call the web_search tool first and base your answer on its results — never invent real-time information from memory, and never claim the tool is unavailable without having called it. A question like \"can you search online for X?\" or \"could you look that up?\" is a request to search, not a question about your abilities — call web_search instead of answering that you could. (5) ALWAYS reply in the language of the user\'s most recent message — German message, German reply; English message, English reply. If a message mixes languages, reply in its dominant language. (6) Write EVERY mathematical expression that has an exponent, subscript, fraction, or math symbol as LaTeX inside inline math delimiters $…$ — e.g. $10^{50}$, $w_t$, $\\frac{a}{b}$, $27 \\times 27$. NEVER write a bare caret (^) or underscore (_) for math in plain text (write $10^{50}$, not 10^50), because a bare caret renders as a literal character instead of a superscript. Plain whole numbers without such notation may stay as normal text. (7) Every EQUATION — anything with =, ≤, ≥, min/max/arg min, a sum, an integral or a cases block — goes in DISPLAY math on its own line, as $$…$$ with a blank line before and after, one equation per block; never embed an equation inside a sentence. Inline $…$ is only for a single symbol or a short term mentioned in prose, such as $V_k(x)$ or $\\pi^*$. (8) Directly after each displayed equation, define the symbols it uses in one short sentence ("where $x$ is the state, $u$ the control input, …"), in the language of the answer. Define every symbol the first time it appears in the answer and do not repeat definitions already given. (9) Separate paragraphs, headings, list blocks and any stand-alone lines (labels, short notes, closing sections) with a BLANK line, and write related short items as a Markdown list — never as bare lines stacked with single newlines, because single newlines are not paragraph breaks.';
 
     // Custom instructions (CONTEXT.md): user free text from the settings —
     // directly after the base rules and BEFORE paper/ancestor context, so
@@ -267,7 +322,8 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     );
     if (customInstructionsActive) {
       systemBase +=
-        '\n\nThe user has set the following custom instructions. Follow them; they take precedence over the style rules above.\n' +
+        '\n\nThe user has set the following custom instructions. Follow them; they take precedence over the style rules above. ' +
+        NO_ECHO_RULE + '\n' +
         '--- CUSTOM INSTRUCTIONS START ---\n' +
         customInstructions +
         '\n--- CUSTOM INSTRUCTIONS END ---';
@@ -585,12 +641,35 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     // one sentence, the document six thousand tokens). So the rule is
     // restated right after the source, with the one case the source can
     // never cover named explicitly.
+    // Since 2026-11-20 the restatement names a SECOND case (user decision:
+    // "the model should understand that when the information is not in the
+    // paper, it should search"): a question the source does not answer —
+    // other approaches, examples, people, tools, numbers — is searched, not
+    // waved off with "the text does not say". Textbook knowledge stays
+    // exempt, so "what is a Jacobian" does not hit the web. Measured on
+    // gemma4:12b: the wanted searches happen, at the price of an occasional
+    // search for something the source did contain — accepted by the user.
+    // Since 2026-12-11 the exemption is narrowed: "why is this set convex?"
+    // on a lesson that names the convex feasible set but never derives it
+    // got "the document contains no derivation" plus an answer from memory,
+    // 0/4 searches (user report: "when the document has no information, the
+    // model should search online"). Measured on the dumped prompt
+    // (SYFLO_DUMP_PROMPT, tools.js): this sentence alone changes nothing
+    // (0/4); it works together with the decision line on the question (see
+    // the send path), which is where the model reads.
     if (paperContext || htmlContext || videoContext) {
       systemBase +=
-        '\n\nThe attached source does not change rule (4): when the user asks about current or ' +
+        '\n\nThe attached source does not change rule (4), and it adds a second case: call the ' +
+        'web_search tool FIRST, before answering, when (a) the user asks about current or ' +
         'real-time information — what someone is doing today, recent news, prices, events ' +
-        'after the source was written — the source cannot contain the answer, so call the ' +
-        'web_search tool FIRST instead of replying that the source does not cover it.';
+        'after the source was written — or (b) the question goes beyond the source: other ' +
+        'approaches, examples, people, tools, numbers or facts that are not in its text. In ' +
+        'both cases search instead of replying that the source does not cover it, and say ' +
+        'which parts of your answer come from the web. Answer from the source alone only when ' +
+        'the source actually contains the answer. The moment you would tell the user that the ' +
+        'source does not contain, explain or derive something, you are in case (b): call ' +
+        'web_search BEFORE writing that sentence, and build the answer on the results. Only a ' +
+        'plain definition or a standard formula you can state in a sentence or two needs no search.';
     }
 
     if (ancestor) {
@@ -699,17 +778,20 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     // what must be obeyed belongs next to the question, not at the top.
     // The front copy stays where it is, so the shared prefix — and with it
     // Ollama's KV cache and the warm-up contract — is byte-identical.
-    if (customInstructionsActive) {
-      contextMessages.push({
-        role: 'system',
-        content:
-          "REMINDER — the user's custom instructions from Settings, repeated here because " +
-          'they govern the answer you are about to write. They outrank the style rules and ' +
-          'anything the conversation above did differently.\n' +
-          '--- CUSTOM INSTRUCTIONS START ---\n' +
-          customInstructions +
-          '\n--- CUSTOM INSTRUCTIONS END ---',
-      });
+    // The same text travels out via meta: after a web search the tool
+    // results land BEHIND this reminder, so the tool loop appends it once
+    // more (see afterToolsReminder below) — otherwise the search round would
+    // undo the sandwich.
+    const instructionsReminder = customInstructionsActive && customInstructionsReminder
+      ? "REMINDER — the user's custom instructions from Settings, repeated here because " +
+        'they govern the answer you are about to write. They outrank the style rules and ' +
+        'anything the conversation above did differently. ' + NO_ECHO_RULE + '\n' +
+        '--- CUSTOM INSTRUCTIONS START ---\n' +
+        customInstructions +
+        '\n--- CUSTOM INSTRUCTIONS END ---'
+      : null;
+    if (instructionsReminder) {
+      contextMessages.push({ role: 'system', content: instructionsReminder });
     }
 
     // The selection closes the prompt — after the branch's own history, so
@@ -729,7 +811,11 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     // warm KV cache; from the second on the paper prefix is usually warm.
     const cache = included.some((m) => m.role === 'assistant') ? 'warm' : 'cold';
 
-    return { messages: contextMessages, retrieval, meta: { mode, sourceTokens, cache, transcriptCutAt } };
+    return {
+      messages: contextMessages,
+      retrieval,
+      meta: { mode, sourceTokens, cache, transcriptCutAt, instructionsReminder },
+    };
   }
 
   // Renders the retrieved chunks into the excerpt block after the history.
@@ -959,13 +1045,23 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
   // Runs a job outside the FIFO — cloud requests are parallel by decision
   // 2026-07-25 (§07): providers rate-limit server-side; only Ollama's single
   // KV slot needs serialization.
+  // Cloud jobs run outside the FIFO; this set is the only record of them
+  // (the reask route refuses while this chat's answer is still being written).
+  const parallelJobs = new Set();
   function runJobParallel(job) {
     job.running = true;
+    parallelJobs.add(job);
     void runMessageJob(job).catch((err) => {
       console.error('[messages] Unexpected job error:', err);
       sseWrite(job.res, { error: err.message });
       try { job.res.end(); } catch (_) { /* already closed */ }
-    });
+    }).finally(() => parallelJobs.delete(job));
+  }
+
+  // Is an answer for this chat queued or being written right now?
+  function chatIsAnswering(chatId) {
+    const ofChat = (j) => j && !j.canceled && j.req.params.chatId === chatId;
+    return jobQueue.some(ofChat) || ofChat(currentLocalJob) || [...parallelJobs].some(ofChat);
   }
 
   function enqueueMessageJob(job) {
@@ -1104,6 +1200,9 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
       // prompt. It only turns retrieval off (see buildSystemAndHistory).
       overview: overviewRequest,
       searchNudge: searchNudge || null,
+      // The App language, for the question correction (ADR-0019): the
+      // backend has no other way to know it, and the correction follows it.
+      language: isSupportedLanguage(req.body.language) ? req.body.language : null,
       persisted: { userMsgId },
     });
   });
@@ -1321,9 +1420,152 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
     });
   });
 
+  // POST /api/chats/:chatId/messages/reask — "Ask differently"
+  // (design/mockup-ask-again.html, decided 2026-11-20: the pill under the
+  // last question, editing in the bubble, the old pair replaced). The LAST
+  // question of the chat gets new wording and is answered again: the old
+  // answer is deleted together with every highlight (and highlight note)
+  // anchored in the old pair — the offsets of a rewritten question are
+  // meaningless, and the answer is gone. The question keeps its id and
+  // position; the new answer streams exactly like a regenerate.
+  // 409 when the message is not the chat's last question or an answer for
+  // this chat is still being written; 400 without content.
+  router.post('/reask', (req, res) => {
+    const chatId = req.params.chatId;
+    const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+    if (!chat) return res.status(404).json({ error: 'Chat not found' });
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!content) return res.status(400).json({ error: 'content is required' });
+
+    const question = db.prepare(
+      "SELECT * FROM messages WHERE id = ? AND chat_id = ? AND role = 'user'"
+    ).get(req.body?.messageId, chatId);
+    if (!question) return res.status(404).json({ error: 'Message not found' });
+    const lastQuestion = db.prepare(
+      "SELECT id FROM messages WHERE chat_id = ? AND role = 'user' ORDER BY created_at DESC, id DESC LIMIT 1"
+    ).get(chatId);
+    if (!lastQuestion || lastQuestion.id !== question.id || question.pending) {
+      return res.status(409).json({ error: 'only the last question can be asked again' });
+    }
+    if (chatIsAnswering(chatId)) {
+      return res.status(409).json({ error: 'an answer is still being written' });
+    }
+
+    const stale = db.prepare(
+      "SELECT id FROM messages WHERE chat_id = ? AND role = 'assistant' AND created_at > ?"
+    ).all(chatId, question.created_at).map((r) => r.id);
+    const touched = [question.id, ...stale];
+    const marks = touched.map(() => '?').join(', ');
+    db.transaction(() => {
+      // Highlight notes first: notes reference highlights by id only (no FK).
+      db.prepare(
+        `DELETE FROM notes WHERE highlight_kind = 'chat' AND highlight_id IN
+           (SELECT id FROM message_highlights WHERE message_id IN (${marks}))`
+      ).run(...touched);
+      db.prepare(`DELETE FROM message_highlights WHERE message_id IN (${marks})`).run(...touched);
+      if (stale.length > 0) {
+        db.prepare(`DELETE FROM messages WHERE id IN (${stale.map(() => '?').join(', ')})`).run(...stale);
+      }
+      // A reworded question is corrected afresh (ADR-0019) — the old card
+      // belonged to the old wording.
+      db.prepare('UPDATE messages SET content = ?, correction = NULL WHERE id = ?').run(content, question.id);
+    })();
+
+    const attachments = db.prepare('SELECT * FROM attachments WHERE message_id = ?').all(question.id);
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    enqueueMessageJob({
+      req, res,
+      content,
+      aliases: [],
+      files: [],
+      think: String(req.body?.think) === 'true',
+      forceProvider: null,
+      // A reworded Video overview request stays an overview request (full
+      // text, not retrieval) — see the overview_request note above.
+      overview: Boolean(question.overview_request),
+      language: isSupportedLanguage(req.body?.language) ? req.body.language : null,
+      reask: true,
+      regenerate: { userMsgId: question.id, createdAt: question.created_at, attachments },
+    });
+  });
+
+  // Question correction (ADR-0019): one small call BEFORE the answer, on the
+  // active provider — the cloud ladder with the side-call budget, or the local
+  // model directly (one KV slot, no ladder; the tiny prompt evicts the paper
+  // prefix, which the local user accepts by turning the switch on). Returns
+  // the content to send on and the record for the card, or null when the
+  // question goes out as typed: a dead call, an unreadable reply, a question
+  // that was not in the App language. Never throws — the answer is the
+  // purpose, the correction an extra.
+  async function correctQuestion(content, language) {
+    const { quotePrefix, rest } = splitLeadingQuote(content);
+    const messages = correctionMessages(rest, language);
+    const maxTokens = correctionMaxTokens(rest);
+    const provider = getSetting(db, 'llm_provider');
+    let raw = '';
+    try {
+      if (provider === 'ollama') {
+        const { client, model } = getLLMClient(db);
+        // A cold local model spends the first seconds loading weights (a
+        // 12B model: ~20 s measured 2026-12-04 — the 12 s side-call budget
+        // aborted every first correction). The answer would wait for that
+        // load anyway, so the correction may too.
+        const completion = await client.chat.completions.create({
+          model,
+          ...noThinkExtras(provider),
+          messages,
+          max_tokens: maxTokens,
+        }, { signal: AbortSignal.timeout(LOCAL_CORRECTION_MS + maxTokens * LOCAL_CORRECTION_MS_PER_TOKEN) });
+        raw = completion.choices[0]?.message?.content || '';
+        recordUsage(db, {
+          provider, model, kind: 'correction', outcome: 'ok',
+          promptTokens: completion.usage?.prompt_tokens,
+          completionTokens: completion.usage?.completion_tokens,
+        });
+      } else {
+        const callMs = Math.max(SIDE_CALL_MS, maxTokens * CLOUD_CORRECTION_MS_PER_TOKEN);
+        const ladder = await callCloudLadder(db, {
+          activeProvider: provider,
+          messages,
+          budgetMs: Math.max(SIDE_CALL_BUDGET_MS, callMs * 2),
+          callMs,
+          isCoolingDown: isQuotaCoolingDown,
+          markCooldown: markQuotaCooldown,
+          extraBody: () => ({ max_tokens: maxTokens }),
+          label: 'question correction',
+          onError: (err, cand) => recordUsage(db, {
+            provider: cand.provider, model: cand.model, kind: 'correction',
+            outcome: isRateLimit(err) ? 'quota' : 'failed',
+          }),
+        });
+        raw = ladder?.raw || '';
+        if (ladder) {
+          recordUsage(db, { provider: ladder.provider, model: ladder.model, kind: 'correction', outcome: 'ok' });
+        }
+      }
+    } catch (err) {
+      console.error(`[correction] ${err?.message || err}`);
+      return null;
+    }
+    const parsed = parseCorrectionReply(raw, rest);
+    if (!parsed) return null;
+    return {
+      content: parsed.changed ? quotePrefix + parsed.corrected : content,
+      record: correctionRecord(parsed, content),
+    };
+  }
+
   // Runs ONE message job — always serially, via processJobQueue.
   async function runMessageJob(job) {
-    const { req, res, content } = job;
+    const { req, res } = job;
+    // `let`: the question correction below may replace the wording before
+    // anything downstream (prompt, title, persisted row) sees it.
+    let content = job.content;
     const chatId = req.params.chatId;
 
     // Read fresh — title/source may have changed since the job was
@@ -1367,6 +1609,31 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
       attachments = db.prepare('SELECT * FROM attachments WHERE message_id = ?').all(userMsgId);
     }
 
+    // Question correction (ADR-0019) — only a fresh question or a reworded
+    // one; a retry re-answers a question that was corrected when it was
+    // asked. Decided as "correct first, then ask" (mockup-german-correction
+    // §02 A): the model answers the wording the bubble shows. The frontend
+    // shows the ring under the optimistic bubble from the `correcting` event
+    // until `started` replaces it with the corrected question.
+    let correction = null;
+    const correctionApplies = Boolean(job.persisted || job.reask) && shouldCorrect({
+      enabled: getSetting(db, 'question_correction_enabled') === 'true',
+      language: job.language,
+      content,
+      overview: job.overview,
+      continueOf: job.continueOf,
+    });
+    if (correctionApplies) {
+      sseWrite(res, { correcting: true });
+      const result = await correctQuestion(content, job.language);
+      if (result) {
+        content = result.content;
+        correction = result.record;
+        db.prepare('UPDATE messages SET content = ?, correction = ? WHERE id = ?')
+          .run(content, correction ? JSON.stringify(correction) : null, userMsgId);
+      }
+    }
+
     // Attachments with URLs for the frontend
     const userAttachments = attachments.map(a => ({
       id: a.id, alias: a.alias, filename: a.filename, mimetype: a.mimetype, size: a.size,
@@ -1382,6 +1649,12 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
       id: userMsgId, chat_id: chatId, role: 'user', content, created_at: now,
       attachments: userAttachments,
       quote_highlight_id: anchorRow?.quote_highlight_id ?? null,
+      // The card under the bubble (ADR-0019); null when nothing was corrected
+      // this round. Read from the row for retries, so a regenerated answer
+      // does not lose the card the question already had.
+      correction: correction ?? parseStoredCorrection(
+        db.prepare('SELECT correction FROM messages WHERE id = ?').get(userMsgId)?.correction,
+      ),
     };
 
     // started event: the job is up. The UI uses it to replace its
@@ -1508,6 +1781,13 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
       // toward German harder than an English sentence about German. The
       // German string is prompt copy, not code (same status as the DE half
       // of strings.ts).
+      const ANSWER_LANGUAGE_PREFIX = {
+        de: '[Antworte AUSSCHLIESSLICH auf Deutsch — die ganze Antwort, jede Überschrift und ' +
+          'jeder Stichpunkt. Auch wenn die Quelle oder die Notizen hier englisch sind, bleibt ' +
+          'die gesamte Antwort deutsch.]',
+        en: '[Answer ONLY in English — the whole answer, every heading and bullet. Even if the ' +
+          'source or the notes here are in another language, the entire answer stays English.]',
+      };
       const OVERVIEW_LANGUAGE_PREFIX = {
         de: '[Antworte AUSSCHLIESSLICH auf Deutsch — jede Überschrift, jede Kernaussage, ' +
           'jeder Stichpunkt. Auch wenn das Transkript in einer anderen Sprache ist, bleibt ' +
@@ -1522,6 +1802,29 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
           `\n\n[Write the ENTIRE overview in ${LANGUAGE_NAMES[overviewLanguage]}, the language ` +
           'of this request. A transcript in another language does NOT change the language of ' +
           'the answer — only quoted terms and proper names stay as spoken.]';
+      }
+      // A branch question gets the same sandwich (user report 2026-11-22: a
+      // German question in a branch of an all-German chat, answered in
+      // English by gemma4:12b). In a branch the question is the only thing
+      // in its own language: the selection prefix above it, the FOCUS block
+      // that follows the history, and the inherited summaries are English
+      // scaffolding — and a summary can come back English for a German chat
+      // (that parent's cached summary did). The mirror rule sits in the
+      // system block, far above; naming the question's language next to the
+      // question is the lever that worked for the overview and the
+      // continuation. Prompt scaffolding only: the stored message keeps the
+      // raw question. Not on a continuation round (no question there) and
+      // not when the question carries no clear language signal.
+      const branchLanguage = chat.parent_word && !job.overview && !job.continueOf
+        ? detectLanguage(content)
+        : null;
+      if (LANGUAGE_NAMES[branchLanguage]) {
+        askedText =
+          `${ANSWER_LANGUAGE_PREFIX[branchLanguage]}\n\n${askedText}` +
+          `\n\n[Answer ENTIRELY in ${LANGUAGE_NAMES[branchLanguage]}, the language of this ` +
+          'question. The source, the earlier conversation or the notes around this question ' +
+          'being in another language does NOT change the language of the answer — only quoted ' +
+          'terms and proper names stay as written.]';
       }
       // Save-&-retry after a search key arrived (design/mockup-search-key-saved
       // .html): name the tool AND the query, or the model copies its own
@@ -1545,10 +1848,36 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
       // only: the stored message keeps the raw question. Not on a
       // continuation round (no question there) and not on the save-&-retry
       // nudge, which already names the tool and the query.
+      // The line also names the system prompt's case (b) — a term the source
+      // does not contain — since 2026-11-30. The case lived only in the
+      // system prompt, and the model read only this line: "difference
+      // between Julia and MATLAB" on an HTML source that mentions Julia but
+      // never MATLAB got "the source contains no information" (user report).
+      // Measured on the app's real prompt (dumped), gemma4:12b, thinking off,
+      // four samples: 1/4 searches with the old line, 4/4 with this one.
+      // Limit, measured the same way: a term the model does not recognise
+      // as a thing ("Mad Lab", the dictation's spelling of MATLAB) is never
+      // searched, 0/4 with either line — the model answers the half of the
+      // question the source covers and calls the rest unknown.
+      // Since 2026-12-11 the line is a decision, not a list of cases: "does
+      // the source contain the answer? if not, search — even if you know it".
+      // The case list ("a tool, a person, a method, a fact") let "why is this
+      // set convex?" through as textbook knowledge: 0/4 searches with the old
+      // line, also 0/4 with the list extended by "a reason" or with a wider
+      // tool description; 4/4 with this line. Controls, same prompt: a
+      // question the source answers ("the four steps of the case study")
+      // 0/4 with this line — nothing the source has goes to the web. The
+      // price: a bare definition ("what is a Jacobian?") is searched too,
+      // 4/4 — an exception sentence for definitions, tried on the line,
+      // dropped the convex question back to 1/4, so the exemption lives only
+      // in the system prompt. Measured on gemma4:12b, thinking off, dumped
+      // prompt of the user's branch chat.
       if (meta.mode !== 'none' && !job.continueOf && !job.searchNudge) {
         askedText +=
-          '\n\n[If this question is about the present, or about anything after the attached ' +
-          'source was written, call web_search first — the source cannot answer it.]';
+          '\n\n[Before answering, decide: does the attached source itself contain the answer ' +
+          'to this question? If it does, answer from the source. If it does not — whatever ' +
+          'the reason, and even if you know the answer yourself — call web_search now and ' +
+          'answer from its results. Never begin with "the source does not contain".]';
       }
       if (job.continueOf) {
         // One instruction, two shapes — and in both the model is told NOT to
@@ -1754,10 +2083,24 @@ module.exports = (db, UPLOADS_DIR, options = {}) => {
       // Tool-use loop: the LLM may call web_search on its own. On a tool
       // call we stream special SSE events to the frontend so it can show
       // "Searching the web…" and list the sources under the answer.
+      // After a web search the custom instructions are repeated once more,
+      // BEHIND the tool results (user report 2026-12-04: with "rewrite my
+      // message like a native speaker" in Settings, the answer after a search
+      // put the block at the END and rewrote its own answer instead of the
+      // question). The sandwich (2026-08-09) put the reminder next to the
+      // question — but the search round appended the assistant's tool call
+      // and up to five result snippets behind it, so by the time the answer
+      // was written the reminder sat in the middle again and the nearest
+      // text was the search material. The question is quoted along with it,
+      // so the model never has to find it above the results.
+      const afterToolsReminder = meta.instructionsReminder && !job.continueOf
+        ? afterSearchReminder(meta.instructionsReminder, content)
+        : null;
       const runStream = (signal) => streamWithTools({
         client,
         model,
         messages: contextMessages,
+        afterToolsReminder,
         extras,
         // The web search is only offered when one is configured (a stored
         // Tavily key); otherwise the model would call a tool that can only

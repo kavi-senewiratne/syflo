@@ -9,12 +9,14 @@
  *     chats)
  *
  * Both anchor kinds point at their branch from the opposite side: a PDF
- * highlight via `chatId`, a chat-text highlight via `childChatId`. The PDF
- * wins when a branch somehow has both — with a source attached, the PDF is
- * what the user is looking at.
+ * highlight via `chatId`, a chat-text highlight via `childChatId`. When a
+ * branch has both, the door the user last came through wins (`entry`,
+ * chat/branchEntry.ts, 2026-11-22); without a remembered door the PDF wins —
+ * with a source attached, the PDF is what the user is looking at.
  */
 
 import type { Highlight, HighlightColor, MessageHighlight } from '../types';
+import type { BranchEntry } from './branchEntry';
 
 export type BranchSourceJump =
   | { kind: 'pdf'; highlightId: string }
@@ -26,7 +28,9 @@ export type BranchSourceJump =
       endOffset: number;
       color: HighlightColor;
       highlightId: string;
-    };
+    }
+  // A branch-word link was the door: back to its message, no mark to flash.
+  | { kind: 'message'; chatId: string; messageId: string };
 
 interface Sources {
   /** PDF highlights of the tree (as loaded for the PDF pane). */
@@ -35,24 +39,37 @@ interface Sources {
   parentHighlights: MessageHighlight[];
 }
 
+const chatJump = (h: MessageHighlight): BranchSourceJump => ({
+  kind: 'chat',
+  chatId: h.chatId,
+  messageId: h.messageId,
+  startOffset: h.startOffset,
+  endOffset: h.endOffset,
+  color: h.color,
+  highlightId: h.id,
+});
+
 export function branchSourceJump(
   branchChatId: string,
   { pdfHighlights, parentHighlights }: Sources,
+  entry: BranchEntry | null = null,
 ): BranchSourceJump | null {
+  // The remembered door first — but only while its mark still exists and
+  // still belongs to this branch (a deleted mark falls back to the rank).
+  if (entry?.kind === 'pdf') {
+    const h = pdfHighlights.find((x) => x.id === entry.highlightId && x.chatId === branchChatId);
+    if (h) return { kind: 'pdf', highlightId: h.id };
+  } else if (entry?.kind === 'chat') {
+    const h = parentHighlights.find((x) => x.id === entry.highlightId && x.childChatId === branchChatId);
+    if (h) return chatJump(h);
+  } else if (entry?.kind === 'word') {
+    return { kind: 'message', chatId: entry.chatId, messageId: entry.messageId };
+  }
+
   const pdf = pdfHighlights.find((h) => h.chatId === branchChatId);
   if (pdf) return { kind: 'pdf', highlightId: pdf.id };
 
   const chat = parentHighlights.find((h) => h.childChatId === branchChatId);
-  if (chat) {
-    return {
-      kind: 'chat',
-      chatId: chat.chatId,
-      messageId: chat.messageId,
-      startOffset: chat.startOffset,
-      endOffset: chat.endOffset,
-      color: chat.color,
-      highlightId: chat.id,
-    };
-  }
+  if (chat) return chatJump(chat);
   return null;
 }

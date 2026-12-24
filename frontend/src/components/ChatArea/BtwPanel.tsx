@@ -21,9 +21,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeftRight, GitBranch, MessageCircleQuestionMark, Pin, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import { REHYPE_KATEX_OPTIONS } from '../../markdown/katexOptions';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import { useStrings } from '../../strings';
 import type { Aside } from '../../types';
@@ -244,8 +246,8 @@ export function BtwPanel({ aside, onDismiss, onKeep, onBranch, modelLabels, prov
           // Chat — nur kleiner.
           <div className="prose prose-sm max-w-none">
             <ReactMarkdown
-              remarkPlugins={[remarkGfm, remarkMath]}
-              rehypePlugins={[[rehypeKatex, { errorColor: 'var(--color-gray-500, #6b7280)', strict: 'ignore' }]]}
+              remarkPlugins={[remarkGfm, remarkMath, remarkBreaks]}
+              rehypePlugins={[[rehypeKatex, REHYPE_KATEX_OPTIONS]]}
               components={{
                 // Dieselben Element-Klassen wie MessageBubble — Tailwind
                 // Preflight nimmt Listen ihre Marker, die kommen nur über

@@ -56,6 +56,7 @@ describe('readBridgeMessage', () => {
     expect(readBridgeMessage(msg({ ...ready, type: 'selection', text: 'a', anchor, rect }), expected))
       .toEqual({ type: 'selection', text: 'a', anchor, rect });
     expect(readBridgeMessage(msg({ ...ready, type: 'selection-cleared' }), expected)).toEqual({ type: 'selection-cleared' });
+    expect(readBridgeMessage(msg({ ...ready, type: 'pointer-down' }), expected)).toEqual({ type: 'pointer-down' });
     expect(readBridgeMessage(msg({ ...ready, type: 'highlight-click', id: 'k1', rect }), expected))
       .toEqual({ type: 'highlight-click', id: 'k1', rect });
   });
@@ -66,6 +67,16 @@ describe('readBridgeMessage', () => {
     const anchor = { exact: 'a', prefix: '', suffix: '' };
     expect(readBridgeMessage(msg({ ...ready, type: 'anchor-not-found', anchor }), expected))
       .toEqual({ type: 'anchor-not-found', anchor });
+  });
+
+  it('reads the boxes of a settled jump and drops malformed entries', () => {
+    expect(readBridgeMessage(msg({ ...ready, type: 'anchor-in-view', id: 'jump-1', rects: [{ left: 1, top: 2, width: 3, height: 4 }, 'x'] }), expected))
+      .toEqual({ type: 'anchor-in-view', id: 'jump-1', rects: [{ left: 1, top: 2, width: 3, height: 4 }] });
+    expect(readBridgeMessage(msg({ ...ready, type: 'anchor-in-view', id: 7, rects: [] }), expected)).toBeNull();
+    expect(readBridgeMessage(msg({ ...ready, type: 'anchor-in-view', id: 'jump-1' }), expected)).toBeNull();
+    expect(readBridgeMessage(msg({ ...ready, type: 'anchor-rects', id: 'jump-1', rects: [{ left: 1, top: 2, width: 3, height: 4 }, 'x'] }), expected))
+      .toEqual({ type: 'anchor-rects', id: 'jump-1', rects: [{ left: 1, top: 2, width: 3, height: 4 }] });
+    expect(readBridgeMessage(msg({ ...ready, type: 'anchor-rects', id: 7, rects: [] }), expected)).toBeNull();
   });
 
   it('keeps section index -1 (before the first heading)', () => {

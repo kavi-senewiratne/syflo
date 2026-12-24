@@ -99,10 +99,13 @@ function spawnBackend() {
       SYFLO_DATA_DIR: dataDir,
       SYFLO_FRONTEND_DIR: frontendDir,
       PORT: String(BACKEND_PORT),
+      // Closing the stdin pipe asks the backend to shut down — and to stop
+      // the Ollama it started (ADR-0014). See stopBackend.
+      SYFLO_EXIT_ON_STDIN_END: '1',
       ...(renderServer ? { SYFLO_RENDER_URL: renderServer.url, SYFLO_RENDER_TOKEN: renderServer.token } : {}),
     },
     // Make backend logs visible in the app's console output
-    stdio: 'inherit',
+    stdio: ['pipe', 'inherit', 'inherit'],
   });
   backendProcess.on('exit', (code) => {
     backendProcess = null;
@@ -114,8 +117,19 @@ function spawnBackend() {
 
 function stopBackend() {
   if (backendProcess) {
-    backendProcess.kill();
+    // Ask first (stdin EOF: the backend stops its Ollama and exits), kill
+    // only a backend that ignores the request. If this process is gone
+    // before the timer fires, the pipe closes with it — same request.
+    const proc = backendProcess;
     backendProcess = null;
+    try {
+      proc.stdin.end();
+    } catch (_) {
+      /* already closed */
+    }
+    setTimeout(() => {
+      if (proc.exitCode === null && !proc.killed) proc.kill();
+    }, 3000).unref();
   }
 }
 
@@ -138,10 +152,11 @@ function waitFor(url, tries = 60, intervalMs = 500) {
 
 // Dock icon and desktop launcher follow the app theme (user request
 // 2026-07-23). ink-blue/mushroom-kingdom/matrix/hyrule are pixel-exact 1024px
-// captures of the dock tiles from design/mockup-logo-icons-round6.html (96px
-// tile cloned into a zoom-8.33 wrapper, omitBackground; user request
-// 2026-07-24: "every pixel as in the mockup"). professional renders from
-// design/app-icon-professional.svg.
+// captures of the dock tiles from the (since retired) logo mockups; professional
+// renders from the Simply Blue inverted tile (white tile, blue mark, 2026-09-12).
+// assets/icon.png is the fallback and equals the default theme's icon
+// (mushroom-kingdom since 2026-08-22; it was the retired Ink Blue tile until
+// 2026-11-19, which is what the Linux taskbar kept showing).
 const THEME_IDS = ['professional', 'mushroom-kingdom', 'hyrule', 'ink-blue', 'matrix'];
 
 function themeIconPath(id) {
@@ -165,15 +180,53 @@ function setDesktopLauncherIcon(iconPng) {
   });
 }
 
-ipcMain.on('syflo:set-theme', (_event, id) => {
-  if (process.platform !== 'darwin' || !THEME_IDS.includes(id)) return;
-  const icon = themeIconPath(id);
+// Linux counterpart (2026-11-19): GNOME's taskbar shows the Icon= of the
+// .desktop file whose StartupWMClass matches the window, never the window's
+// own icon — so the launcher file is rewritten in place. Best effort: only
+// the user's own launchers under ~/.local/share/applications that start
+// Syflo are touched, and only when the Icon= line actually changes.
+function setLinuxLauncherIcon(iconPng) {
+  const dir = path.join(app.getPath('home'), '.local', 'share', 'applications');
+  let entries = [];
   try {
-    app.dock.setIcon(icon);
-  } catch (err) {
-    console.error('Dock-Icon:', err.message);
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
   }
-  setDesktopLauncherIcon(icon);
+  for (const name of entries) {
+    if (!/^syflo.*\.desktop$/i.test(name)) continue;
+    const file = path.join(dir, name);
+    try {
+      const text = fs.readFileSync(file, 'utf8');
+      if (!/^StartupWMClass=Syflo$/m.test(text)) continue;
+      const next = text.replace(/^Icon=.*$/m, `Icon=${iconPng}`);
+      if (next !== text) fs.writeFileSync(file, next);
+    } catch (err) {
+      console.error('Desktop launcher icon:', err.message);
+    }
+  }
+}
+
+let mainWindow = null;
+
+ipcMain.on('syflo:set-theme', (_event, id) => {
+  if (!THEME_IDS.includes(id)) return;
+  const icon = themeIconPath(id);
+  if (process.platform === 'darwin') {
+    try {
+      app.dock.setIcon(icon);
+    } catch (err) {
+      console.error('Dock-Icon:', err.message);
+    }
+    setDesktopLauncherIcon(icon);
+  } else if (process.platform === 'linux') {
+    try {
+      mainWindow?.setIcon(icon);
+    } catch (err) {
+      console.error('Window icon:', err.message);
+    }
+    setLinuxLauncherIcon(icon);
+  }
 });
 
 async function createWindow() {
@@ -184,10 +237,14 @@ async function createWindow() {
     minWidth: 900,
     minHeight: 600,
     show: false,
+    // Linux/Windows take the window icon from here (macOS uses the dock
+    // icon); the theme handler above swaps it once the renderer reports.
+    icon: path.join(__dirname, 'assets', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
     },
   });
+  mainWindow = win;
   win.once('ready-to-show', () => win.show());
 
   // Links in LLM-generated markdown must never open arbitrary web content

@@ -18,6 +18,7 @@ import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ModelPicker, type PickerGroup } from '../components/ChatArea/ModelPicker';
 import { api } from '../api';
+import { OVERFLOW_TIP_DELAY_MS } from '../overflowTip';
 
 // One cloud group now (cost is a word on the row, not a group): the picker
 // itself splits it into "usable now" and "not usable right now".
@@ -245,6 +246,19 @@ describe('the unusable group only exists when it has members', () => {
   });
 });
 
+/** Hovers a row and waits out the bubble's dwell (overflowTip.ts). */
+function hover(el: HTMLElement) {
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(el);
+    act(() => {
+      vi.advanceTimersByTime(OVERFLOW_TIP_DELAY_MS);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe('the pill claims a limit only when there is one', () => {
   it('stays plain while the active model is merely in an unknown state', async () => {
     // The amber clock says "at its limit, answers fail over" — for an
@@ -257,7 +271,14 @@ describe('the pill claims a limit only when there is one', () => {
     await act(async () => { await Promise.resolve(); });
 
     expect(screen.queryByTestId('pill-cooling-dot')).not.toBeInTheDocument();
-    expect(screen.getByTestId('model-pill'))
-      .toHaveAttribute('title', 'Switch model (gemini-flash-latest)');
+    // No native `title` on the pill any more: a cut model name shows itself
+    // in the Kurzinfo bubble on hover (overflowTip.ts, 2026-11-22).
+    const pill = screen.getByTestId('model-pill');
+    expect(pill).not.toHaveAttribute('title');
+    const label = pill.querySelector('[data-overflow-label]') as HTMLElement;
+    Object.defineProperty(label, 'scrollWidth', { value: 200, configurable: true });
+    Object.defineProperty(label, 'clientWidth', { value: 120, configurable: true });
+    hover(pill);
+    expect(pill.getAttribute('data-tip')).toBe('Gemini Flash');
   });
 });

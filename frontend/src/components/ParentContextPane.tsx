@@ -26,6 +26,7 @@ import { MessageBubble } from './ChatArea/MessageBubble';
 import { MathText, hasMath, plainMathText } from './MathText';
 import { useStrings } from '../strings';
 import type { ChatDetail, ChatSelection, Message, MessageHighlight, WordPopup } from '../types';
+import { overflowTip } from '../overflowTip';
 
 interface Props {
   chat: ChatDetail;
@@ -33,6 +34,7 @@ interface Props {
   // Jump back into the parent chat (toolbar button).
   onOpenChat: (id: string) => void;
   onSelectChat: (id: string) => void;
+  onBranchWordClick?: (chatId: string, from: { chatId: string; messageId: string }) => void;
   onWordRightClick: (popup: WordPopup) => void;
   onChatSelection: (sel: ChatSelection, context: string, x: number, y: number) => void;
   onHighlightContextMenu: (highlight: MessageHighlight, x: number, y: number) => void;
@@ -55,6 +57,7 @@ export function ParentContextPane({
   highlights,
   onOpenChat,
   onSelectChat,
+  onBranchWordClick,
   onWordRightClick,
   onChatSelection,
   onHighlightContextMenu,
@@ -89,9 +92,9 @@ export function ParentContextPane({
     >
       {/* Toolbar — mirrors the PDF pane's toolbar row */}
       <div className="h-11 shrink-0 flex items-center justify-between px-4 bg-white border-b border-gray-200">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0" {...overflowTip(plainMathText(chat.title))}>
           <MessageSquare size={14} className="text-gray-400 shrink-0" />
-          <span className={`text-[13px] font-medium text-gray-900 ${hasMath(chat.title) ? 'syflo-math-fade' : 'truncate'}`} title={plainMathText(chat.title)}>
+          <span data-overflow-label="" className={`text-[13px] font-medium text-gray-900 ${hasMath(chat.title) ? 'syflo-math-fade' : 'truncate'}`}>
             <MathText text={chat.title} />
           </span>
           <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-gray-400 bg-gray-50 border border-gray-200 rounded px-1.5 py-px">
@@ -125,7 +128,7 @@ export function ParentContextPane({
                     onWordRightClick({ word, context, x, y })
                   }
                   branchWords={branchWords}
-                  onBranchClick={onSelectChat}
+                  onBranchClick={onBranchWordClick ?? onSelectChat}
                   highlights={highlights}
                   onChatSelection={onChatSelection}
                   onHighlightContextMenu={onHighlightContextMenu}

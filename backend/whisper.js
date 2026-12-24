@@ -180,6 +180,17 @@ function createWhisperManager({
     }
   }
 
+  // Prewarm: spawn the server as soon as a dictation STARTS (mic opens),
+  // not when it stops. The cold start (~8 s with the model outside the OS
+  // page cache, 2026-07-23) then overlaps with the user speaking instead of
+  // being added to the wait for the transcript (2026-11-22). Idempotent
+  // while running; the idle timer is re-armed so a started-but-cancelled
+  // dictation still releases the RAM.
+  async function warm() {
+    await ensureStarted();
+    armIdleTimer();
+  }
+
   async function shutdown() {
     clearIdleTimer();
     readyPromise = null;
@@ -197,7 +208,7 @@ function createWhisperManager({
     });
   }
 
-  return { transcribe, isRunning, shutdown };
+  return { transcribe, warm, isRunning, shutdown };
 }
 
 module.exports = { createWhisperManager, WhisperSetupError, cleanTranscript };

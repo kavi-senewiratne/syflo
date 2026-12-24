@@ -43,6 +43,12 @@ describe('ChatArea, HTML source', () => {
     const entry = screen.getByTestId('attach-menu-upload-pdf');
     expect(entry).toHaveTextContent('Upload file');
     expect(entry).toHaveTextContent('PDF, HTML');
+    // Monospace themes (Matrix) made "Datei hochladen" and the pill wrap onto
+    // two lines; the menu grows instead (2026-11-30).
+    const pill = screen.getByText('PDF, HTML');
+    expect(pill.className).toContain('whitespace-nowrap');
+    expect(pill.className).toContain('shrink-0');
+    expect(screen.getByText('Upload file').className).toContain('whitespace-nowrap');
     const accept = screen.getByTestId('pdf-file-input').getAttribute('accept') ?? '';
     expect(accept).toContain('.pdf');
     expect(accept).toContain('.html');

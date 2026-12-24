@@ -204,6 +204,101 @@ function createDb(dbPath = DB_PATH) {
       label TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    -- Notes (design/mockup-notes.html, decisions 2026-11-20). A note is the
+    -- user's own text, either attached to ONE highlight of any of the four
+    -- anchors (highlight_kind + highlight_id, at most one note per highlight)
+    -- or free — written with /note in a chat (both NULL). A free note
+    -- remembers anchor_message_id, the last message of the chat at the time,
+    -- so the transcript can draw it at that point in time (same idea as
+    -- chats.branch_anchor_message_id). chat_id is the chat the note was made
+    -- in; for a highlight note that is the chat whose popup saved it.
+    CREATE TABLE IF NOT EXISTS notes (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      highlight_kind TEXT CHECK(highlight_kind IN ('pdf','chat','transcript','html')),
+      highlight_id TEXT,
+      anchor_message_id TEXT,
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_highlight ON notes(highlight_kind, highlight_id);
+    CREATE INDEX IF NOT EXISTS idx_notes_chat ON notes(chat_id);
+
+    -- The definition of a highlighted passage, remembered with the mark
+    -- (ADR-0017, user request 2026-11-20): the popup computed it on every
+    -- click. One row per highlight; it goes when the highlight goes, so a
+    -- passage marked again is explained again.
+    CREATE TABLE IF NOT EXISTS highlight_definitions (
+      highlight_kind TEXT NOT NULL CHECK(highlight_kind IN ('pdf','chat','transcript','html')),
+      highlight_id TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (highlight_kind, highlight_id)
+    );
+
+    -- Learning map (ADR-0020, 2026-12-05): the Lern-Coach conversation per tree,
+    -- cross links between branches, and the review schedule per branch.
+    -- All three hang on the tree's chats and go with them (ON DELETE CASCADE;
+    -- better-sqlite3 runs with foreign_keys ON, see branch_anchor_message_id).
+    CREATE TABLE IF NOT EXISTS coach_messages (
+      id TEXT PRIMARY KEY,
+      root_chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+      kind TEXT CHECK(kind IN ('unsure','patterns','tips','free')),
+      content TEXT NOT NULL,          -- user: plain text; assistant: JSON (see coach.js)
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_coach_messages_root ON coach_messages(root_chat_id, created_at);
+    CREATE TABLE IF NOT EXISTS links (
+      id TEXT PRIMARY KEY,
+      root_chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      a_chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      b_chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('confirmed','rejected')),
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_links_root ON links(root_chat_id);
+    CREATE TABLE IF NOT EXISTS reviews (
+      chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+      due_at TEXT NOT NULL,
+      interval_days INTEGER NOT NULL,
+      reviewed_at TEXT NOT NULL,
+      last_verdict TEXT NOT NULL CHECK(last_verdict IN ('right','partial','wrong'))
+    );
+    -- The quiz question of a branch (ADR-0020, mockup §11 B, 2026-12-06): the
+    -- learner's own question is often no question at all (a dictated
+    -- statement), so the model turns question + answer into ONE short quiz
+    -- question, once per branch and language, and this row keeps it.
+    CREATE TABLE IF NOT EXISTS review_questions (
+      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      language TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      question TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (chat_id, language)
+    );
+    -- Bookmark (ADR-0022, 2026-12-11): where the learner stopped in a tree.
+    -- ONE per tree (root_chat_id UNIQUE) — dragging the symbol again moves it.
+    -- chat_id is the chat the spot belongs to (a branch, or the root for a
+    -- source spot); anchor is JSON shaped by kind:
+    --   chat:  { afterMessageId: string|null }   the line sits after that message
+    --   pdf:   { pageNumber: number, y: number }  y as a fraction of the page height
+    --   html:  { anchor: HtmlAnchor }             the bridge's text anchor
+    --   video: { startSeconds: number }           the transcript row
+    -- Checked off = row deleted; the next start then opens no tree by itself.
+    CREATE TABLE IF NOT EXISTS bookmarks (
+      id TEXT PRIMARY KEY,
+      root_chat_id TEXT NOT NULL UNIQUE REFERENCES chats(id) ON DELETE CASCADE,
+      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('chat','pdf','html','video')),
+      anchor TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Migration 2026-08-06: drop the rows that are still the old seeded English
@@ -236,6 +331,13 @@ function createDb(dbPath = DB_PATH) {
   if (!chatsCols.some((c) => c.name === 'html_source_id')) {
     db.exec('ALTER TABLE chats ADD COLUMN html_source_id TEXT REFERENCES html_sources(id) ON DELETE SET NULL');
   }
+  // Review card (2026-12-14, user): after a wrong answer the card shows the
+  // answer back then AND a thinking pattern — one sentence the model makes
+  // together with the quiz question. Rows without one are regenerated.
+  if (!db.prepare('PRAGMA table_info(review_questions)').all().some((c) => c.name === 'pattern')) {
+    db.exec('ALTER TABLE review_questions ADD COLUMN pattern TEXT');
+  }
+
 
   // Migration: html_sources.unfrozen_json (nullable) — JSON list of the network
   // resources that could not be frozen into the stored copy (ADR-0013, decision 7).
@@ -428,6 +530,17 @@ function createDb(dbPath = DB_PATH) {
   // retrieval/chunking instead of the full-text overview mode it started in.
   if (!messagesCols.some((c) => c.name === 'overview_request')) {
     db.exec('ALTER TABLE messages ADD COLUMN overview_request INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // Migration: messages.correction — the learning part of a corrected
+  // question (ADR-0019): JSON `{ original, note, words }`. The corrected
+  // wording itself IS `content` (what the model saw, what the bubble shows,
+  // what highlights anchor to); this column keeps what the user typed, the
+  // one note and the new words for the card under the bubble. NULL on
+  // questions sent with the setting off, on questions that needed nothing,
+  // and on every question from before the column existed.
+  if (!messagesCols.some((c) => c.name === 'correction')) {
+    db.exec('ALTER TABLE messages ADD COLUMN correction TEXT');
   }
 
   // Migration: messages.covered_until_seconds — the second the transcript

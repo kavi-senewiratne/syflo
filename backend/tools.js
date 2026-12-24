@@ -161,13 +161,24 @@ function toolImpls(deps = {}) {
           url: hit.url,
           snippet: hit.snippet,
         }));
-        return JSON.stringify({ query, results });
+        return JSON.stringify({ query, results, instruction: SEARCH_RESULTS_INSTRUCTION });
       } catch (err) {
         return JSON.stringify({ error: 'search-failed', message: err.message || 'Search failed' });
       }
     },
   };
 }
+
+/**
+ * What the model must DO with the results. A model that wrote its answer
+ * before searching (gemma4:12b, 2026-11-20) otherwise treats the search as
+ * done and adds nothing but a footer — the results reach the UI as a source
+ * list under an answer that never used them.
+ */
+const SEARCH_RESULTS_INSTRUCTION =
+  'Now answer the user\'s question with these results: say what they add, name '
+  + 'the sources you draw on, and do not repeat text you already wrote before '
+  + 'the search — the user has that on screen; continue from it.';
 
 /**
  * What the model must DO when the search could not run (W2).
@@ -309,9 +320,19 @@ class ThinkTagFilter {
   }
 }
 
-async function streamWithTools({ client, model, messages, onText, onToolEvent, onThinking, onReasoning, onPerf, extras = {}, signal, searchDeps, tools }) {
+async function streamWithTools({ client, model, messages, onText, onToolEvent, onThinking, onReasoning, onPerf, extras = {}, signal, searchDeps, tools, afterToolsReminder = null }) {
   // Defensive: keep messages in a local array we can append to across rounds.
   const convo = [...messages];
+  // `afterToolsReminder` (text or null): appended as a late system message
+  // behind every batch of tool results, so the caller's closing instructions
+  // stay the LAST thing the model reads before it writes the answer. The
+  // caller builds the prompt so that what must be obeyed sits next to the
+  // question (routes/messages.js, instruction sandwich 2026-08-09); a search
+  // round used to push the tool call and its results behind that, and the
+  // answer after a search ignored the instructions (user report 2026-12-04).
+  // One copy at a time: before the next round's tool call is appended the
+  // previous copy is removed, so the transcript never carries two.
+  let reminderIndex = -1;
 
   // Three ways to arrive at the tool list, in order of precedence:
   //   1. `tools` — the caller already decided. Preferred, because the Ollama
@@ -412,6 +433,18 @@ async function streamWithTools({ client, model, messages, onText, onToolEvent, o
       ...(usageSupported ? { stream_options: { include_usage: true } } : {}),
     });
 
+    // SYFLO_DUMP_PROMPT=<file>: append every request body this loop sends,
+    // one JSON line per round. The only way to measure a prompt change on the
+    // app's REAL prompt (sources, ancestors, reminders) instead of a
+    // hand-built copy — the search-rule measurements in routes/messages.js
+    // were taken this way. Off unless set; never in the packaged app.
+    if (process.env.SYFLO_DUMP_PROMPT) {
+      require('fs').appendFileSync(
+        process.env.SYFLO_DUMP_PROMPT,
+        JSON.stringify({ at: new Date().toISOString(), round, body: makeBody() }) + '\n'
+      );
+    }
+
     let stream;
     // Up to three degradations (tools, extras, stream_options) — each is
     // disabled at most once; after that the error really propagates.
@@ -504,7 +537,7 @@ async function streamWithTools({ client, model, messages, onText, onToolEvent, o
     } catch (err) {
       // Abort (stop button): the already-streamed text remains valid —
       // return it instead of throwing so the route can save it.
-      if (isAbortError(err)) return roundText;
+      if (isAbortError(err)) return finalText ? `${finalText}\n\n${roundText}` : roundText;
       throw err;
     }
 
@@ -548,8 +581,15 @@ async function streamWithTools({ client, model, messages, onText, onToolEvent, o
     // (not 'tool_calls'), which used to end the loop here with an empty
     // answer (live incident 2026-07-26). Accumulated tool calls always mean
     // a tool round, whatever the finish_reason says.
+    // Every round's text is part of the answer, not only the last one's.
+    // gemma4:12b writes its answer FIRST and calls web_search afterwards
+    // (user report 2026-11-20: 900 characters streamed, then the search, then
+    // a 371-character footer — and only the footer was stored, so the answer
+    // the user had just read vanished when the done event replaced it). What
+    // was streamed is what gets saved: rounds are joined by a blank line.
+    if (roundText) finalText = finalText ? `${finalText}\n\n${roundText}` : roundText;
+
     if (toolCalls.size === 0) {
-      finalText = roundText;
       reportPerf(roundFinishReason);
       break;
     }
@@ -563,6 +603,10 @@ async function streamWithTools({ client, model, messages, onText, onToolEvent, o
       function: { name: tc.name, arguments: tc.arguments || '{}' },
       ...(tc.extra_content ? { extra_content: tc.extra_content } : {}),
     }));
+    if (reminderIndex !== -1) {
+      convo.splice(reminderIndex, 1);
+      reminderIndex = -1;
+    }
     convo.push({
       role: 'assistant',
       content: roundText || null,
@@ -596,6 +640,14 @@ async function streamWithTools({ client, model, messages, onText, onToolEvent, o
         tool_call_id: tc.id,
         content: result,
       });
+    }
+
+    // The provider layer turns a second `system` message into a labelled user
+    // turn where that is needed (llm.js, Gemini keeps only one), so the role
+    // here is the same one the caller uses for its late instructions.
+    if (afterToolsReminder) {
+      reminderIndex = convo.length;
+      convo.push({ role: 'system', content: afterToolsReminder });
     }
   }
 

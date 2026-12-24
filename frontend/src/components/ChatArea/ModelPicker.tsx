@@ -29,6 +29,7 @@ import { Popover } from '../Popover';
 import { splitByAvailability } from '../../chat/pickerGroups';
 import { useStrings } from '../../strings';
 import type { LLMProvider } from '../../types';
+import { overflowTipFromText } from '../../overflowTip';
 
 // One row in the drop-up: local Ollama models (name + parameter_size) and
 // cloud registry models (name + label + canThink + vision) share this shape.
@@ -303,7 +304,7 @@ export function ModelPicker({ activeProvider, activeModel, groups, ollamaReachab
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={activeCoolText ? S.pillCoolingTip(active?.label ?? activeModel, activeCoolText) : S.switchModel(activeModel)}
+        {...overflowTipFromText()}
         data-testid="model-pill"
         className="@max-[19rem]:hidden h-9 max-w-[11rem] @max-[23rem]:max-w-[8rem] px-3 inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-50 text-[12.5px] font-medium text-gray-500 hover:text-gray-800 transition-colors disabled:opacity-50"
       >
@@ -312,7 +313,7 @@ export function ModelPicker({ activeProvider, activeModel, groups, ollamaReachab
             <Clock size={11} />
           </span>
         )}
-        <span className="truncate">{active?.label ?? activeModel}</span>
+        <span data-overflow-label="" className="truncate">{active?.label ?? activeModel}</span>
         <ChevronDown size={13} className="shrink-0" />
       </button>
 
@@ -367,11 +368,12 @@ export function ModelPicker({ activeProvider, activeModel, groups, ollamaReachab
                       else onOpenSettings();
                     }}
                     data-testid={`setup-item-${provider}`}
+                    {...overflowTipFromText()}
                     className="w-full flex items-start gap-2 px-2.5 py-2 rounded-lg text-left transition-colors hover:bg-gray-50"
                   >
                     <Zap size={12} className="shrink-0 mt-1 text-blue-700" />
                     <span className="flex-1 min-w-0">
-                      <span className="block font-semibold text-[13px] text-gray-900 truncate">
+                      <span data-overflow-label="" className="block font-semibold text-[13px] text-gray-900 truncate">
                         {m.label ?? m.name}
                       </span>
                       <span className="block text-[11.5px] text-gray-500">{subtitle}</span>
@@ -416,13 +418,14 @@ export function ModelPicker({ activeProvider, activeModel, groups, ollamaReachab
                     title={entry && stateOf(entry) === 'unknown' ? S.statusUnknownTip : undefined}
                     onClick={() => { onSelectModel(provider, m.name); setOpen(false); }}
                     data-testid={`model-item-${m.name}`}
+                    {...overflowTipFromText()}
                     className={`w-full flex items-start gap-2 px-2.5 py-2 rounded-lg text-left transition-colors disabled:cursor-default ${
                       isActive ? 'bg-blue-50' : localDown ? '' : 'hover:bg-gray-50'
                     }`}
                   >
                     {paid && <Lock size={12} className="shrink-0 mt-1 text-gray-400" />}
                     <span className="flex-1 min-w-0">
-                      <span className={`block font-semibold text-[13px] truncate ${badge || localDown || paid ? 'text-gray-400' : 'text-gray-900'}`}>
+                      <span data-overflow-label="" className={`block font-semibold text-[13px] truncate ${badge || localDown || paid ? 'text-gray-400' : 'text-gray-900'}`}>
                         {m.label ?? m.name}
                       </span>
                       {subtitle && <span className="block text-[11.5px] text-gray-500">{subtitle}</span>}
@@ -524,9 +527,9 @@ export function ModelPicker({ activeProvider, activeModel, groups, ollamaReachab
         {/* Footer honesty (§02): the dot belongs to Ollama reachability
             ONLY — the app cannot know a cloud provider is up, so the
             cloud gets a neutral count, never a fake green dot. */}
-        <div className="flex items-center gap-1.5 px-2.5 pt-1.5 pb-0.5 text-[11px] text-gray-500" data-testid="picker-provider-status">
+        <div className="flex items-center gap-1.5 px-2.5 pt-1.5 pb-0.5 text-[11px] text-gray-500" data-testid="picker-provider-status" {...overflowTipFromText({ wide: true })}>
           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${ollamaReachable && localGroupModels.length > 0 ? 'bg-green-500' : 'bg-gray-300'}`} />
-          <span className="truncate">
+          <span data-overflow-label="" className="truncate">
             {!ollamaReachable
               ? S.ollamaNotReachable
               : localGroupModels.length === 0

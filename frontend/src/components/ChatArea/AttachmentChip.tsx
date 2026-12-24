@@ -1,6 +1,7 @@
 import { Image as ImageIcon, FileText, File as FileIcon, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useStrings } from '../../strings';
+import { overflowTipFromText } from '../../overflowTip';
 
 interface Props {
   alias: string;
@@ -73,7 +74,7 @@ export function AttachmentChip({ alias, filename, mimetype, previewUrl, onRemove
   // Kompakte Pillenform — wird im @-Autocomplete-Dropdown verwendet. Unverändert.
   if (compact) {
     return (
-      <div className="inline-flex items-center gap-2 bg-gray-100 rounded-full pl-1 pr-2 py-0.5 text-xs text-gray-700 max-w-[16rem]">
+      <div className="inline-flex items-center gap-2 bg-gray-100 rounded-full pl-1 pr-2 py-0.5 text-xs text-gray-700 max-w-[16rem]" {...overflowTipFromText()}>
         {isImage && previewUrl ? (
           <img
             src={previewUrl}
@@ -86,7 +87,7 @@ export function AttachmentChip({ alias, filename, mimetype, previewUrl, onRemove
           </span>
         )}
         <span className="font-medium text-blue-600 shrink-0" data-testid="attachment-alias">{alias}</span>
-        <span className="truncate text-gray-500">{filename}</span>
+        <span data-overflow-label="" className="truncate text-gray-500">{filename}</span>
       </div>
     );
   }
@@ -96,7 +97,7 @@ export function AttachmentChip({ alias, filename, mimetype, previewUrl, onRemove
   return (
     <div
       className="relative w-24 h-24 rounded-xl border border-gray-200 bg-gray-50 overflow-hidden shadow-sm group"
-      title={filename}
+      {...overflowTipFromText()}
     >
       {/* Vorschau-Bereich: füllt die obere Fläche */}
       {isImage && previewUrl ? (
@@ -108,7 +109,7 @@ export function AttachmentChip({ alias, filename, mimetype, previewUrl, onRemove
       ) : (
         <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-blue-50 to-blue-100 text-blue-600 px-1">
           <Icon size={28} />
-          <span className="mt-1 text-[10px] text-gray-600 text-center leading-tight line-clamp-2 break-all">
+          <span data-overflow-label="" className="mt-1 text-[10px] text-gray-600 text-center leading-tight line-clamp-2 break-all">
             {filename}
           </span>
         </div>
@@ -132,7 +133,7 @@ export function AttachmentChip({ alias, filename, mimetype, previewUrl, onRemove
             type="button"
             onClick={editable ? () => setEditing(true) : undefined}
             className={`block w-full text-left font-semibold text-[11px] text-[#fff] truncate ${editable ? 'cursor-text hover:underline' : 'cursor-default'}`}
-            title={editable ? S.clickToRename(alias) : alias}
+            data-overflow-label=""
             tabIndex={editable ? 0 : -1}
             data-testid="attachment-alias"
           >

@@ -216,4 +216,42 @@ describe('FloatingPopup', () => {
       await screen.findByRole('button', { name: /copied/i });
     });
   });
+
+  // An existing mark in the popup (design/mockup-highlight-popup-full.html,
+  // variant B, 2026-11-20).
+  describe('an existing mark', () => {
+    it('shows the trash only when the owner can delete', () => {
+      const { rerender } = render(<FloatingPopup {...defaultProps} onPickColor={vi.fn()} />);
+      expect(screen.queryByTestId('popup-delete-highlight')).toBeNull();
+      const onDelete = vi.fn();
+      rerender(<FloatingPopup {...defaultProps} onPickColor={vi.fn()} onDelete={onDelete} />);
+      fireEvent.click(screen.getByRole('button', { name: /delete highlight/i }));
+      expect(onDelete).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens the header tips below and end-aligned, inside the clipping popup', () => {
+      // The popup clips (overflow-hidden); a tip above the top-right corner was
+      // cut to a sliver (user report 2026-11-20, Matrix theme).
+      render(<FloatingPopup {...defaultProps} onPickColor={vi.fn()} onDelete={vi.fn()} />);
+      for (const name of [/delete highlight/i, /copy text/i]) {
+        const btn = screen.getByRole('button', { name });
+        expect(btn).toHaveAttribute('data-tip');
+        expect(btn).toHaveAttribute('data-tip-below');
+        expect(btn).toHaveAttribute('data-tip-end');
+      }
+    });
+
+    it('offers the linked chat instead of a second branch when the mark has one', () => {
+      const onOpenLinkedChat = vi.fn();
+      render(
+        <FloatingPopup {...defaultProps} onPickColor={vi.fn()} onAskInChat={vi.fn()} onOpenLinkedChat={onOpenLinkedChat} />,
+      );
+      expect(screen.queryByTestId('popup-open-child-chat')).toBeNull();
+      // "Ask in chat" stays: a quote into the open chat is still useful.
+      expect(screen.getByTestId('popup-ask-in-chat')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('popup-open-linked-chat'));
+      expect(onOpenLinkedChat).toHaveBeenCalledTimes(1);
+      expect(defaultProps.onOpenChildChat).not.toHaveBeenCalled();
+    });
+  });
 });

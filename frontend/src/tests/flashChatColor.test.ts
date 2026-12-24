@@ -1,68 +1,72 @@
 /**
- * tests/flashChatColor.test.ts
+ * Sprung-Flash im Chat (highlightAnchors.ts, paintFlashChatRange).
  *
- * Der Drawer-Sprung-Flash blinkt die Chat-Markierung in IHRER Farbe an —
- * wie bei den PDF-Highlights (Nutzerkorrektur 2026-07-22, 2. Runde).
- * Pro Farbe ein eigener ::highlight-Stil `syflo-chat-hl-flash-<farbe>`
- * (index.css); jsdom hat keine Custom Highlight API, darum werden CSS.highlights
- * und Highlight VOR dem Modul-Import gestubbt (supportsCustomHighlights wird
- * beim Import ausgewertet).
+ * Seit 2026-11-22 kommt der ganze Flash aus den Overlay-Gruppen in
+ * flashGlow.ts: Halo um die Silhouette und Aufhellung der Fläche in der
+ * Farbe der Markierung. Kein ::highlight-Flash-Stil mehr — der lief über
+ * eine Custom Property auf der Nachrichten-Zeile und kostete auf
+ * formelreichen Antworten 59 ms pro Frame.
  */
-
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-
-vi.stubGlobal(
-  'Highlight',
-  class {
-    priority = 0;
-    ranges: unknown[];
-    constructor(...ranges: unknown[]) {
-      this.ranges = ranges;
-    }
-  },
-);
-vi.stubGlobal('CSS', { highlights: new Map<string, unknown>() });
-
-const { paintFlashChatRange, clearFlashChatRange } = await import('../chat/highlightAnchors');
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const registry = () => (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
 
+beforeAll(() => {
+  if (!('highlights' in CSS)) (CSS as unknown as { highlights: Map<string, unknown> }).highlights = new Map();
+  if (!('Highlight' in globalThis)) (globalThis as unknown as { Highlight: unknown }).Highlight = class { priority = 0; };
+});
+
+const { paintFlashChatRange, clearFlashChatRange } = await import('../chat/highlightAnchors');
+
 const mkRoot = () => {
-  const div = document.createElement('div');
-  div.textContent = 'The marked passage lives here.';
-  return div;
+  const root = document.createElement('div');
+  root.textContent = 'Hello world!';
+  document.body.appendChild(root);
+  return root;
 };
+const layer = () => document.querySelector('[data-syflo-flash-glow]');
+const lift = () => layer()?.querySelector('.syflo-hl-flash-lift') ?? null;
 
-describe('drawer jump flash in highlight color', () => {
-  beforeEach(() => registry().clear());
+afterEach(() => {
+  vi.useRealTimers();
+  document.body.innerHTML = '';
+  registry().clear();
+});
 
-  it('paints the flash with the style of the highlight color', () => {
+describe('chat flash = halo + lift overlay in the mark colour', () => {
+  it('legt Halo und Lift in der Farbe der Markierung an, keinen ::highlight-Stil', () => {
     paintFlashChatRange('m1', mkRoot(), { startOffset: 4, endOffset: 10, color: 'green' });
-
-    expect(registry().has('syflo-chat-hl-flash-green')).toBe(true);
+    expect(Array.from(registry().keys()).filter((k) => k.includes('flash'))).toEqual([]);
+    expect(layer()!.getAttribute('data-syflo-flash-glow')).toBe('green');
+    expect(lift()!.getAttribute('data-color')).toBe('green');
+    clearFlashChatRange('m1');
   });
 
-  it('replaces the previous style when a different color flashes', () => {
+  it('wechselt die Farbe, wenn ein anderer Sprung eine andere Markierung trifft', () => {
     const root = mkRoot();
     paintFlashChatRange('m1', root, { startOffset: 0, endOffset: 3, color: 'green' });
     paintFlashChatRange('m1', root, { startOffset: 0, endOffset: 3, color: 'pink' });
-
-    expect(registry().has('syflo-chat-hl-flash-green')).toBe(false);
-    expect(registry().has('syflo-chat-hl-flash-pink')).toBe(true);
-  });
-
-  it('clearFlashChatRange removes the painted color style', () => {
-    paintFlashChatRange('m1', mkRoot(), { startOffset: 0, endOffset: 3, color: 'orange' });
+    expect(document.querySelectorAll('[data-syflo-flash-glow]').length).toBe(1);
+    expect(lift()!.getAttribute('data-color')).toBe('pink');
     clearFlashChatRange('m1');
-
-    expect(registry().has('syflo-chat-hl-flash-orange')).toBe(false);
   });
 
-  it('painting null clears the owner’s flash (blink-off phase)', () => {
+  it('startet den Flash einmal pro Sprung, nicht pro Commit', () => {
+    const root = mkRoot();
+    paintFlashChatRange('m1', root, { startOffset: 0, endOffset: 3, color: 'green' });
+    const first = layer();
+    paintFlashChatRange('m1', root, { startOffset: 0, endOffset: 3, color: 'green' });
+    expect(layer()).toBe(first);
+    clearFlashChatRange('m1');
+  });
+
+  it('räumt auf, wenn der Flash endet oder der Besitzer wechselt', () => {
     const root = mkRoot();
     paintFlashChatRange('m1', root, { startOffset: 0, endOffset: 3, color: 'yellow' });
+    expect(layer()).not.toBeNull();
+    paintFlashChatRange('m2', mkRoot(), null); // eine fremde Bubble räumt nichts weg
+    expect(layer()).not.toBeNull();
     paintFlashChatRange('m1', root, null);
-
-    expect(registry().has('syflo-chat-hl-flash-yellow')).toBe(false);
+    expect(layer()).toBeNull();
   });
 });

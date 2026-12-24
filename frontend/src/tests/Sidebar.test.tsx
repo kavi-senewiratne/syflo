@@ -1,7 +1,8 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { Sidebar } from '../components/Sidebar';
 import type { Chat } from '../types';
+import { OVERFLOW_TIP_DELAY_MS } from '../overflowTip';
 
 const mockChats: Chat[] = [
   { id: '1', title: 'First Chat', parent_id: null, parent_word: null, created_at: new Date().toISOString(), children: [] },
@@ -9,6 +10,19 @@ const mockChats: Chat[] = [
     { id: '3', title: 'Child Chat', parent_id: '2', parent_word: 'quantum', created_at: new Date().toISOString(), children: [] }
   ]},
 ];
+
+/** Hovers a row and waits out the bubble's dwell (overflowTip.ts). */
+function hover(el: HTMLElement) {
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(el);
+    act(() => {
+      vi.advanceTimersByTime(OVERFLOW_TIP_DELAY_MS);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe('Sidebar', () => {
   const defaultProps = {
@@ -135,13 +149,13 @@ describe('Sidebar', () => {
     const label = row.querySelector('[data-overflow-label]') as HTMLElement;
 
     // jsdom measures 0/0 — not cut: hovering must arm nothing.
-    fireEvent.mouseEnter(row);
+    hover(row);
     expect(row.getAttribute('data-tip')).toBeNull();
 
     // A label wider than its box IS cut: hovering arms the wrapped bubble.
     Object.defineProperty(label, 'scrollWidth', { value: 300, configurable: true });
     Object.defineProperty(label, 'clientWidth', { value: 180, configurable: true });
-    fireEvent.mouseEnter(row);
+    hover(row);
     expect(row.getAttribute('data-tip')).toBe('First Chat');
     expect(row.hasAttribute('data-tip-wrap')).toBe(true);
   });

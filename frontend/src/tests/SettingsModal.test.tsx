@@ -39,6 +39,7 @@ const ollamaSettings: Settings = {
   anthropic_api_key_set: false,
   custom_instructions: '',
   custom_instructions_enabled: true,
+  question_correction_enabled: false,
   tavily_api_key_set: false,
 };
 
@@ -665,6 +666,7 @@ describe('SettingsModal – custom instructions (Instructions tab)', () => {
     ...ollamaSettings,
     custom_instructions: 'Correct my German after every answer.',
     custom_instructions_enabled: true,
+    question_correction_enabled: false,
   };
 
   async function openInstructionsTab(settings: Settings = savedSettings) {
@@ -700,6 +702,7 @@ describe('SettingsModal – custom instructions (Instructions tab)', () => {
       ...savedSettings,
       custom_instructions: 'Use simple words.',
       custom_instructions_enabled: false,
+      question_correction_enabled: false,
     };
     vi.mocked(api.updateSettings).mockResolvedValue(updated);
     const onSaved = vi.fn();
@@ -783,8 +786,46 @@ describe('SettingsModal – App language (Language tab)', () => {
 
     expect(screen.getByText('Dictation')).toBeInTheDocument();
     expect(screen.getByText('Automatic · German + English')).toBeInTheDocument();
-    // Read-only: keine Auswahl, kein Switch fürs Diktat (ADR-0004).
-    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    // Read-only: keine Auswahl, kein Switch fürs Diktat (ADR-0004). Der
+    // einzige Switch des Tabs ist die Fragen-Korrektur (ADR-0019).
+    const switches = screen.getAllByRole('switch');
+    expect(switches).toHaveLength(1);
+    expect(switches[0]).toHaveAttribute('aria-label', 'Correct my questions before sending');
+  });
+
+  // ─── Question correction (ADR-0019, mockup-german-correction §03 A2) ───────
+  // ONE switch under the language tiles; no language of its own and no
+  // explanatory text (TASTE §2, 2026-12-05: "Zu viele Worte hier" — the tab
+  // carried four notes). Saves on click, alone, like the search key.
+
+  it('shows the correction switch off on a fresh install, without a note', async () => {
+    await openLanguageTab();
+
+    const sw = screen.getByTestId('question-correction-switch');
+    expect(sw).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByText(/rephrased in natural English/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/How language works/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/nothing to configure/)).not.toBeInTheDocument();
+  });
+
+  it('saves the switch alone on click and reflects the saved value', async () => {
+    vi.mocked(api.updateSettings).mockResolvedValue({ ...ollamaSettings, question_correction_enabled: true });
+    await openLanguageTab();
+
+    fireEvent.click(screen.getByTestId('question-correction-switch'));
+
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledWith({ question_correction_enabled: true }));
+    await waitFor(() => expect(screen.getByTestId('question-correction-switch')).toHaveAttribute('aria-checked', 'true'));
+  });
+
+  it('flips back when the save fails', async () => {
+    vi.mocked(api.updateSettings).mockRejectedValue(new Error('offline'));
+    await openLanguageTab();
+
+    fireEvent.click(screen.getByTestId('question-correction-switch'));
+
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTestId('question-correction-switch')).toHaveAttribute('aria-checked', 'false'));
   });
 });
 

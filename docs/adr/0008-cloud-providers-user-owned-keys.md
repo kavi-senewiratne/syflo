@@ -102,7 +102,8 @@ can OCCUPY rather than on RAM:
 - **The 32k window is baked into every model Syflo pulls** (`/api/create`
   with `num_ctx`, no second download) and the window the daemon really loaded
   is read back from `/api/ps` and stored as `ollama_context_length:<model>`.
-  Reason: the npm install on Linux/Windows never starts Ollama, so
+  Reason: the npm install on Linux/Windows never started Ollama (it does
+  since ADR-0014, but a foreign daemon keeps its owner's environment), so
   `OLLAMA_CONTEXT_LENGTH` is unset, Ollama's own default is 4096 on cards under
   24 GB, and `/v1` ignores `num_ctx` — a paper prompt was silently cut off at
   the front. `getModelInfo` now budgets from the stored value, then the env,

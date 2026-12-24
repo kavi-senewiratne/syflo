@@ -10,7 +10,7 @@
  *   - Karten: Zitat (2 Zeilen), Quelle (PDF · p. N / Chat · Branch-Name),
  *     Erstellungsdatum klein rechts
  *   - Klick springt zum Highlight (Callback), Rechtsklick öffnet das
- *     bestehende HighlightActionsMenu (Callback — der Owner rendert es)
+ *     bestehende Auswahl-Popup der Markierung (Callback — der Owner rendert es)
  *   - Esc schließt
  * Correction (2026-07-31): aktiver Chip weicht vom Mockup ab — statt
  * hartem bg-gray-900/text-white (in Matrix invertiert die Gray-Rampe,
@@ -23,11 +23,12 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Code, FileText, Highlighter, MessageSquare, TvMinimalPlay, X } from 'lucide-react';
+import { Code, FileText, Highlighter, MessageSquare, StickyNote, TvMinimalPlay, X } from 'lucide-react';
 import { useTreeHighlights } from '../../hooks/useTreeHighlights';
 import { useLabels } from '../../hooks/useLabels';
 import { useStrings } from '../../strings';
-import { MathText, hasMath } from '../MathText';
+import { MathText, hasMath, plainMathText } from '../MathText';
+import { overflowTip } from '../../overflowTip';
 import { formatDuration } from '../../video/format';
 import { HIGHLIGHT_COLORS } from '../../types';
 import type { HighlightColor, TreeHighlight } from '../../types';
@@ -104,7 +105,11 @@ export function HighlightsDrawer({
     return c;
   }, [items]);
 
-  const visible = selected.size === 0 ? items : items.filter((i) => selected.has(i.color));
+  // "With note" (mockup-notes.html §02) narrows on top of the colors.
+  const [withNote, setWithNote] = useState(false);
+  const noted = withNote ? items.filter((i) => !!i.note) : items;
+  const visible = selected.size === 0 ? noted : noted.filter((i) => selected.has(i.color));
+  const noteCount = items.filter((i) => !!i.note).length;
   const groups = HIGHLIGHT_COLORS
     .map((color) => ({ color, groupItems: visible.filter((i) => i.color === color) }))
     .filter((g) => g.groupItems.length > 0);
@@ -160,6 +165,23 @@ export function HighlightsDrawer({
           >
             {S.all} <span className={selected.size === 0 ? 'text-blue-400' : 'text-gray-400'}>{items.length}</span>
           </button>
+          {noteCount > 0 && (
+            <button
+              type="button"
+              data-focus-item="drawer-filter-note"
+              data-testid="drawer-filter-note"
+              aria-pressed={withNote}
+              onClick={() => setWithNote((v) => !v)}
+              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] transition-all ${
+                withNote
+                  ? 'border-blue-600 font-bold text-blue-700'
+                  : 'border-gray-200 bg-white font-medium text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              <StickyNote size={10} className="shrink-0" />
+              {S.withNote} <span className={withNote ? 'text-blue-400' : 'text-gray-400'}>{noteCount}</span>
+            </button>
+          )}
           {HIGHLIGHT_COLORS.map((color) => {
             const active = selected.has(color);
             return (
@@ -221,13 +243,25 @@ export function HighlightsDrawer({
                   e.preventDefault();
                   onItemContextMenu(item, e.clientX, e.clientY);
                 }}
+                {...overflowTip(plainMathText(item.text))}
                 className={`relative mb-2 w-full rounded-lg border bg-white py-2.5 pl-4 pr-3 text-left transition-all hover:-translate-y-px hover:shadow-sm before:absolute before:bottom-2.5 before:left-1.5 before:top-2.5 before:w-[3px] before:rounded-sm before:opacity-55 before:content-[''] ${
                   item.id === focusHighlightId
                     ? 'border-blue-600 shadow-sm'
                     : 'border-gray-100 hover:border-gray-200'
                 } ${BAR_BG[item.color]}`}
               >
-                <span className="line-clamp-2 block text-xs leading-normal text-gray-700"><MathText text={item.text} /></span>
+                <span data-overflow-label="" className="line-clamp-2 block text-xs leading-normal text-gray-700"><MathText text={item.text} /></span>
+                {/* The note under the quote (mockup-notes.html §02): the
+                    reader's own words in full ink, the quote stays gray. */}
+                {item.note && (
+                  <span
+                    className="mt-1.5 flex items-start gap-1.5 text-xs leading-normal text-gray-900"
+                    data-testid={`drawer-note-${item.id}`}
+                  >
+                    <StickyNote size={11} className="mt-0.5 shrink-0 text-gray-400" />
+                    <span className="min-w-0 whitespace-pre-wrap">{item.note}</span>
+                  </span>
+                )}
                 <span className="mt-1.5 flex min-w-0 items-center gap-1.5 text-[10.5px] font-medium text-gray-400">
                   {/* One icon per source: page, video, chat. The video marks
                       joined the drawer on 2026-08-16 and name their MOMENT —
@@ -256,7 +290,7 @@ export function HighlightsDrawer({
                         : S.transcriptSource(formatDuration(item.startSeconds) ?? '')}
                     </span>
                   ) : (
-                    <span className={`min-w-0 ${hasMath(item.chatTitle) ? 'syflo-math-fade' : 'truncate'}`}>
+                    <span data-overflow-label={plainMathText(S.chatSource(item.chatTitle))} className={`min-w-0 ${hasMath(item.chatTitle) ? 'syflo-math-fade' : 'truncate'}`}>
                       <MathText text={S.chatSource(item.chatTitle)} />
                     </span>
                   )}

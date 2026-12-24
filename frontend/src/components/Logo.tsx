@@ -11,7 +11,7 @@
  * cells). Colors and fonts here are the fixed brand constants of each theme's
  * logo — intentionally hardcoded, not the semantic UI tokens.
  */
-import { useId, useSyncExternalStore } from 'react';
+import { useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import type { ThemeId } from '../theme';
 
 // The theme lives as a `data-theme` attribute on <html> (see theme.ts), so a
@@ -69,45 +69,83 @@ function MatrixMark({ size = 20 }: { size?: number }) {
   );
 }
 
-const VARIANTS: Record<ThemeId, React.ReactNode> = {
-  professional: (
+
+// Simply Blue (theme id "professional"): bare mark + wordmark in the theme's
+// own UI face.
+//
+// Bare mark, no tile (user choice 2026-08-22, design/mockup-logo-simply-blue-
+// round9.html §03/S5 + round11.html/R2). Two-tone without a second hue: the
+// nodes are RINGS — white hole, blue wall — while trunk and origin node stay
+// solid. Geometry R2: nodes at (41.77|11.35) and (41.77|36.65) so the branch
+// cap ends exactly on the hole's edge.
+//
+// Wordmark (round 15/16, user choices 2026-08-25/28): the SAME face as the
+// rest of the theme, mixed case, 600/15 px, "flo" in the mark's own blue,
+// ink gray-800 — the exact ink of the empty-state headline it sits above.
+//
+// VERTICAL ALIGNMENT — round 17 (user decision 2026-12-09): the word's INK
+// CENTRE sits on the mark's trunk line, i.e. the midpoint between the two
+// ring nodes. Rounds 13–16 anchored the mark on the cap band with a constant
+// offset measured on macOS (SF Pro). That constant was wrong everywhere else:
+// `system-ui` resolves to Noto Sans on Linux and Segoe UI on Windows, each
+// with its own cap height, ascent and descender, so the mark drifted off the
+// text by platform. The offset is therefore MEASURED at mount from the font
+// the browser actually used (canvas TextMetrics on the computed font), and
+// the ink band is the real one — ascender of "S/f/l" to descender of "y" —
+// not the line box, whose centre the flex row would otherwise use.
+export function measureInkCentreOffset(
+  word: HTMLElement,
+  mark: HTMLElement,
+  scale: number,
+): number | null {
+  const ctx = document.createElement('canvas').getContext?.('2d');
+  if (!ctx || typeof ctx.measureText !== 'function') return null;
+  const cs = getComputedStyle(word);
+  ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const m = ctx.measureText(word.textContent ?? '');
+  if (!Number.isFinite(m.actualBoundingBoxAscent)) return null;
+  // Where the baseline sits on screen: a zero-size inline probe aligned to it.
+  const probe = document.createElement('span');
+  probe.style.fontSize = '0';
+  probe.style.verticalAlign = 'baseline';
+  word.appendChild(probe);
+  const baseline = probe.getBoundingClientRect().top;
+  probe.remove();
+  const inkCentre = baseline - (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2 * scale;
+  const r = mark.getBoundingClientRect();
+  const markCentre = r.top + r.height / 2 - parseFloat(mark.style.top || '0') * scale;
+  return (inkCentre - markCentre) / scale;
+}
+
+function BasicLogo({ scale = 1 }: { scale?: number }) {
+  const wordRef = useRef<HTMLSpanElement>(null);
+  const markRef = useRef<SVGSVGElement>(null);
+  useLayoutEffect(() => {
+    const word = wordRef.current;
+    const mark = markRef.current;
+    if (!word || !mark) return;
+    let cancelled = false;
+    const apply = () => {
+      if (cancelled) return;
+      const offset = measureInkCentreOffset(word, mark as unknown as HTMLElement, scale);
+      if (offset !== null) mark.style.top = `${offset.toFixed(2)}px`;
+    };
+    apply();
+    // A web font that arrives later changes the metrics; the system face
+    // used here is ready at once, but keep the logo honest if that changes.
+    document.fonts?.ready.then(apply);
+    return () => { cancelled = true; };
+  }, [scale]);
+  return (
     <>
-      {/* Bare mark, no tile (user choice 2026-08-22, design/mockup-logo-
-          simply-blue-round9.html §03/S5 + round11.html/R2). Basic was the only
-          theme whose logo sat on a tile, which read as an app icon inside the
-          sidebar; the other four all carry the mark alone.
-
-          Two-tone without a second hue: the nodes are RINGS — white hole,
-          blue wall — while trunk and origin node stay solid. The hole must be
-          filled white, not `none`: the sidebar header is white today, but a
-          transparent hole would show whatever sits behind it anywhere else.
-
-          Geometry R2 (48-unit box widened to 50): the branch is unchanged from
-          M1, the nodes moved OUT to (41.77|11.35) and (41.77|36.65). Measured
-          reason: with the node at (38.5|12) the branch tip lands 2.69 units
-          from the node centre, and its round cap (r 2.5) then covers 94 % of
-          the 3.5-unit hole — the ring looked filled in. At distance 6.0 the cap
-          ends exactly on the hole's edge. Moving the node (rather than
-          shortening the branch) keeps the branch length of round 8. */}
-      {/* The mark stays centred on the CAP BAND, not on the flex line box —
-          the eye reads that band as "the word". Re-measured for round 15's
-          system-font setting (user choice 2026-08-25, design/mockup-logo-
-          round15.html §01/§03): at 15 px/700 the system face has a cap height
-          of 10.84 px and a baseline 13.5 px down a 15 px box, which puts the
-          cap-band centre 0.58 px below the centre of the 20 px mark.
-
-          The descender is back with mixed case (2.8 px on the "y"), which is
-          exactly what round 14 avoided by going uppercase. Anchoring on the
-          cap band rather than the full ink band is what keeps that descender
-          out of the vertical decision: it hangs below the bar, it does not
-          move it. */}
       <svg
+        ref={markRef}
         width="20.83"
         height="20"
         viewBox="0 0 50 48"
         fill="none"
         aria-hidden="true"
-        style={{ position: 'relative', top: 0.58 }}
+        style={{ position: 'relative', display: 'block' }}
       >
         <path d="M11 24 H 22 C 28 24, 29 15, 36 13" stroke="#2563EB" strokeWidth="5" strokeLinecap="round" />
         <path d="M22 24 C 28 24, 29 33, 36 35" stroke="#2563EB" strokeWidth="5" strokeLinecap="round" />
@@ -115,41 +153,8 @@ const VARIANTS: Record<ThemeId, React.ReactNode> = {
         <circle cx="41.77" cy="11.35" r="5.5" fill="#FFFFFF" stroke="#2563EB" strokeWidth="4" />
         <circle cx="41.77" cy="36.65" r="5.5" fill="#FFFFFF" stroke="#2563EB" strokeWidth="4" />
       </svg>
-      {/* Round 15 (user choice 2026-08-25, design/mockup-logo-round15.html
-          §01, the "Vorschlag" card): the wordmark uses the SAME face as the
-          rest of this theme — no display font — set mixed case, with "flo" in
-          the mark's own blue.
-
-          This reverses round 9 (which added Plus Jakarta Sans because the logo
-          font "did not match the theme") and round 14's caps. Kept from those
-          rounds: 700 weight and 15 px, so the name still reads as a name and
-          not as a menu label — the system face builds narrower than Plus
-          Jakarta at the same pixel size (measured: "Syflo" is 37.9 px wide,
-          cap height 11.2 px). Tracking goes slightly negative (-0.02em): caps
-          needed opening up, mixed case does not.
-
-          One blue, not two: "flo" takes #2563EB, the exact ink of the mark, so
-          mark and syllable are the same colour rather than a near-match. */}
-      {/* Round 16 (user choice 2026-08-28, design/mockup-logo-round16.html
-          §02 variant B + §04 variant 2) lowers weight and blackness — the two
-          things that made the wordmark the heaviest and darkest text on the
-          empty state, where it sits right above the 32 px serif headline.
-
-          Weight 700 -> 600. The 700 was inherited from round 9's Plus Jakarta
-          Sans and carried over unexamined when round 15 went back to the system
-          face, which builds heavier at the same number. Measured (canvas, stem
-          width over cap height — the usual "how bold does this read" ratio):
-          700 = 20.9 %, 600 = 18.6 %, and the serif headline it sits above is
-          12.4 %. At 700 the name out-weighted the actual headline.
-
-          Colour #101828 (gray-900) -> #1E2939 (gray-800), the exact ink of that
-          headline; the name was the only text in the view on gray-900 (contrast
-          on white 17.75:1 vs the headline's 14.67:1), which read as a different
-          black rather than as emphasis.
-
-          Cap height is 10.75 px at 700, 600 and 500 alike, so the mark's
-          `top: 0.58` offset above is unaffected by this change. */}
       <span
+        ref={wordRef}
         style={{
           fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif",
           fontWeight: 600,
@@ -161,7 +166,12 @@ const VARIANTS: Record<ThemeId, React.ReactNode> = {
         Sy<span style={{ color: '#2563EB' }}>flo</span>
       </span>
     </>
-  ),
+  );
+}
+
+const VARIANTS: Record<ThemeId, React.ReactNode> = {
+  // Rendered by <Logo/> itself so the scale reaches the measurement.
+  professional: null,
 
   'ink-blue': (
     <>
@@ -274,26 +284,31 @@ interface LogoProps {
   // Vergrößert das Logo rein visuell (transform) — die Varianten behalten
   // ihre für die Sidebar abgestimmten Pixelmaße. Für den Empty-State (~1.6).
   scale?: number;
+  // The mark alone, without the wordmark — for the collapsed rail (user
+  // request 2026-11-20: "nur das Symbol"). Every variant is [mark, word],
+  // so a rule in index.css hides the last child instead of each theme
+  // growing a second variant.
+  markOnly?: boolean;
 }
 
-export function Logo({ className, scale = 1 }: LogoProps) {
+export function Logo({ className, scale = 1, markOnly = false }: LogoProps) {
   const theme = useSyncExternalStore(subscribeToTheme, readTheme);
   return (
     <span
-      className={className}
+      className={[className, markOnly ? 'syflo-logo-mark-only' : null].filter(Boolean).join(' ') || undefined}
       role="img"
       aria-label="Syflo"
       style={{
         display: 'inline-flex',
         alignItems: 'center',
-        gap: 9,
+        gap: markOnly ? 0 : 9,
         lineHeight: 1,
         ...(scale !== 1
           ? { transform: `scale(${scale})`, transformOrigin: 'center' }
           : null),
       }}
     >
-      {VARIANTS[theme]}
+      {theme === 'professional' ? <BasicLogo scale={scale} /> : VARIANTS[theme]}
     </span>
   );
 }

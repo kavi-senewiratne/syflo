@@ -37,6 +37,11 @@ const DEFAULTS = {
   // 'true'/'false' string in the TEXT column of the settings table.
   custom_instructions: '',
   custom_instructions_enabled: 'true',
+  // Question correction (ADR-0019): rewrite every question in natural
+  // wording of the App language before it is sent; the learning part lands
+  // under the bubble. Off by default — it is a learner's feature and costs
+  // one extra call per question. Stored as a 'true'/'false' string.
+  question_correction_enabled: 'false',
 };
 
 function getSetting(db, key) {

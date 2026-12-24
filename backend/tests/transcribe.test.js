@@ -83,6 +83,42 @@ describe('POST /api/transcribe', () => {
     expect(manager.isRunning()).toBe(true);
   });
 
+  it('POST /warm starts the whisper server before any audio arrives', async () => {
+    manager = makeManager();
+    app = createApp(db, { transcribe: { manager } });
+
+    expect(manager.isRunning()).toBe(false);
+    const res = await request(app).post('/api/transcribe/warm');
+    expect(res.status).toBe(204);
+    expect(manager.isRunning()).toBe(true);
+
+    // The warmed server serves the dictation that follows.
+    const dictation = await request(app)
+      .post('/api/transcribe')
+      .set('Content-Type', 'audio/wav')
+      .send(tinyWav());
+    expect(dictation.status).toBe(200);
+    expect(dictation.body.text).toContain('fake transcript');
+  });
+
+  it('a warmed but unused server still shuts down after the idle timeout', async () => {
+    manager = makeManager({ idleMs: 150 });
+    app = createApp(db, { transcribe: { manager } });
+
+    await request(app).post('/api/transcribe/warm');
+    expect(manager.isRunning()).toBe(true);
+    await new Promise(r => setTimeout(r, 500));
+    expect(manager.isRunning()).toBe(false);
+  });
+
+  it('POST /warm answers 503 with a setup hint when the model file is missing', async () => {
+    manager = makeManager({ modelPath: '/nonexistent/ggml-small.bin' });
+    app = createApp(db, { transcribe: { manager } });
+    const res = await request(app).post('/api/transcribe/warm');
+    expect(res.status).toBe(503);
+    expect(res.body.error).toMatch(/model not found/i);
+  });
+
   it('shuts the whisper server down after the idle timeout and restarts on demand', async () => {
     manager = makeManager({ idleMs: 150 });
     app = createApp(db, { transcribe: { manager } });

@@ -14,11 +14,17 @@
 import { Children, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import { REHYPE_KATEX_OPTIONS } from '../../markdown/katexOptions';
 import 'katex/dist/katex.min.css';
-import { AlertCircle, ArrowLeftRight, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Clock, Cloud, CornerUpLeft, Cpu, ExternalLink, Info, Key, KeyRound, Loader2, RotateCcw, Search, SlidersHorizontal, Square, WifiOff, X, Zap } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Clock, Cloud, CornerUpLeft, Cpu, ExternalLink, Info, Key, KeyRound, Languages, Loader2, Pencil, RotateCcw, Search, SlidersHorizontal, Square, WifiOff, X, Zap } from 'lucide-react';
+import { ReaskEditor } from './ReaskEditor';
+import { CorrectionSwap, CorrectionTail, useCorrectionSwap } from './CorrectionSwap';
+import { SWAP_CARD_DELAY_MS } from './correctionSwap';
+import type { useVoiceInput } from '../../hooks/useVoiceInput';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import { CARD_ACTION_BTN, CARD_ACTION_BTN_DISABLEABLE, CARD_ACTION_LINK } from './cardActionButton';
 import {
@@ -34,6 +40,18 @@ import {
 } from '../../chat/highlightAnchors';
 import { markedOccurrenceIndex } from '../../chat/markedOccurrence';
 import { splitLeadingQuote } from '../../chat/messageQuote';
+import { noteEdgeGeometry } from '../PdfView';
+import { overflowTipFromText } from '../../overflowTip';
+
+// Deep tone per highlight color for the note edge — the drawer's dot colors,
+// product constants rather than theme tokens (a mark's identity color).
+const NOTE_EDGE_HEX: Record<HighlightColor, string> = {
+  yellow: '#CA8A04',
+  green: '#16A34A',
+  blue: '#2563EB',
+  pink: '#DB2777',
+  orange: '#EA580C',
+};
 import { rangeToCleanText } from '../../chat/selectionText';
 import { snapLiveSelectionToWords } from '../../selection/wordSnap';
 import { sanitizeMath } from '../../markdown/sanitizeMath';
@@ -73,7 +91,9 @@ interface Props {
   isStreaming?: boolean;
   onWordRightClick: (word: string, context: string, x: number, y: number) => void;
   branchWords?: BranchWord[];
-  onBranchClick?: (chatId: string) => void;
+  // `from`: the message the link sits in — the branch remembers it as its
+  // door (chat/branchEntry.ts, 2026-11-22).
+  onBranchClick?: (chatId: string, from: { chatId: string; messageId: string }) => void;
   // YouTube-Kennung des Baum-Videos. Gesetzt heißt: Zeitmarken in dieser
   // Nachricht werden zu Links auf genau diese Sekunde (markdown/timeLinks.ts).
   // Ohne Video bleibt „[3:15]" gewöhnlicher Text.
@@ -86,6 +106,10 @@ interface Props {
   // Persistent chat-text highlights of the whole chat; this bubble paints the
   // ones anchored to its own message (mockup-chat-highlights-ask-in-chat.html).
   highlights?: MessageHighlight[];
+  // Ids of the highlights that carry a note (design/mockup-note-marker.html,
+  // F with 3 px, decided 2026-11-20): a bar in the color's deep tone on the
+  // left edge of the mark's first line.
+  notedIds?: Set<string>;
   // Right-click with a live text selection inside this bubble. The selection
   // carries character offsets into the bubble's rendered plain text.
   onChatSelection?: (sel: ChatSelection, context: string, x: number, y: number) => void;
@@ -106,6 +130,20 @@ interface Props {
   // (nicht die Bubble), in ihrer Highlight-Farbe (wie beim PDF). ChatArea
   // taktet das Blinken, hier wird nur gemalt.
   flashRange?: { startOffset: number; endOffset: number; color: HighlightColor } | null;
+  // "Ask differently" (design/mockup-ask-again.html, 2026-11-20): only the
+  // chat's LAST question carries the quiet pill under its bubble, and only
+  // while nothing is being answered — ChatArea decides and owns the editing
+  // state, so every other bubble can dim while the draft is open. Absent on
+  // every other question: hidden, not disabled.
+  reask?: {
+    editing: boolean;
+    onStart: () => void;
+    onCancel: () => void;
+    onSubmit: (content: string) => void;
+    // Highlights anchored in the old pair that the new answer takes away.
+    highlightsLost: number;
+  };
+  voiceRecorderFactory?: Parameters<typeof useVoiceInput>[0]['recorderFactory'];
   // Retry-Button der '*Failed*'-Fehlerzeile: erzeugt die Antwort neu, ohne
   // dass der Nutzer die Frage erneut tippen/diktieren muss. Ohne Handler
   // wird nur die Fehlerzeile ohne Button gezeigt (z. B. ParentContextPane).
@@ -223,6 +261,21 @@ const LATEX_COMMAND = new RegExp(
     // damit \tanh nicht fälschlich als \tan zählt.
     ')(?![a-zA-Z])',
 );
+// A display block (`$$`, body, `$$` on three lines) written at the
+// indentation of the line it replaces. Inside a list item the body lines
+// are indented to the item's content column (`*   ` → 4 spaces); a block
+// emitted at column 0 would CLOSE the list, and the explanation line that
+// followed — still indented — then became an indented code block showing
+// raw `$s$` in monospace (user report 2026-11-30, Gemini POMDP answer).
+// When the formula shares its line with the list marker, the marker's own
+// width is the content column.
+const LINE_INDENT = /^([ \t]*)(?:(?:[-*+]|\d+[.)])[ \t]+)?/;
+function displayBlock(str: string, offset: number, expr: string): string {
+  const lineStart = str.lastIndexOf('\n', offset - 1) + 1;
+  const prefix = LINE_INDENT.exec(str.slice(lineStart, offset))![0];
+  const indent = prefix.replace(/[^\t]/g, ' ');
+  return `\n${indent}$$\n${indent}${expr.trim()}\n${indent}$$\n`;
+}
 export function normalizeMathDelimiters(content: string): string {
   return (
     content
@@ -259,14 +312,24 @@ export function normalizeMathDelimiters(content: string): string {
       // ein Backtick).
       .replace(/`(\$\$?)([^`$\n]+)\1(?!`)/g, '$1$2$1')
       .replace(/(?<!`)(\$\$?)([^`$\n]+)\1`/g, '$1$2$1')
-      .replace(/\\\[([\s\S]+?)\\\]/g, (_, expr) => `\n$$\n${expr}\n$$\n`)
+      .replace(/\\\[([\s\S]+?)\\\]/g, (_, expr, offset: number, str: string) => displayBlock(str, offset, expr))
+      // One-line `$$…$$`: remark-math parses a `$$` pair that opens and
+      // closes on the SAME line as inline math (math-inline, no block), so
+      // the equation sat inside the paragraph in the theme's text size —
+      // the chat system prompt asks for one display block per equation and
+      // gemma4 wrote exactly `$$V_k(x) = …$$` on its own line (verified
+      // 2026-11-20: 11 such blocks, 0 .katex-display). Only the multi-line
+      // form (`$$`, body, `$$` on separate lines) is math flow, so rewrite
+      // into that form. Lookarounds leave a longer `$$$` run alone; `[^`]`
+      // keeps the rule out of code spans.
+      .replace(/(?<!\$)\$\$([^$\n`]+?)\$\$(?!\$)/g, (_, expr, offset: number, str: string) => displayBlock(str, offset, expr))
       .replace(/\\\(([\s\S]+?)\\\)/g, (_, expr) => `$${expr}$`)
       // Lookarounds keep this from matching INSIDE `$$…$$`: on
       // `$$x = \begin{pmatrix}…$$` the inner `$x = …$` would otherwise be
       // rewritten, leaving two stray `$` that swallow the following prose
       // into a katex-error span (screenshot case 2026-07-25, Bengio answer).
-      .replace(/(?<!\$)\$([^$\n]+)\$(?!\$)/g, (m, expr) =>
-        DISPLAY_INTENT.test(expr) ? `\n$$\n${expr}\n$$\n` : m,
+      .replace(/(?<!\$)\$([^$\n]+)\$(?!\$)/g, (m, expr, offset: number, str: string) =>
+        DISPLAY_INTENT.test(expr) ? displayBlock(str, offset, expr) : m,
       )
   );
 }
@@ -280,6 +343,7 @@ export function MessageBubble({
   onTimeMarkClick,
   onBranchClick,
   highlights,
+  notedIds,
   onChatSelection,
   onHighlightContextMenu,
   pendingSelection,
@@ -309,6 +373,8 @@ export function MessageBubble({
   searchKeyStored,
   chatStreaming,
   htmlFreeze,
+  reask,
+  voiceRecorderFactory,
 }: Props) {
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
   const STR = useStrings();
@@ -319,6 +385,9 @@ export function MessageBubble({
   // Registry display label of a model (label ?? raw name).
   const modelLabel = (name: string): string => modelLabels?.[name] ?? name;
   const isUser = message.role === 'user';
+  // The corrected question replacing the typed one plays the theme's swap
+  // once (CorrectionSwap.tsx); null for every other render of the bubble.
+  const corrSwap = useCorrectionSwap(message);
   const isInterrupted =
     message.role === 'assistant' && message.content.trim() === INTERRUPTED_MARKER;
   const isFailed =
@@ -379,6 +448,21 @@ export function MessageBubble({
   // measure closure, not the first render's (whose `highlights` was empty).
   const measureHlAnchorsRef = useRef(measureHlAnchors);
   measureHlAnchorsRef.current = measureHlAnchors;
+  // The note edges of this bubble: measured from the painted ranges, so
+  // they sit exactly where the mark's first line starts.
+  const [noteEdges, setNoteEdges] = useState<{ id: string; left: number; width: number; top: number; height: number; color: HighlightColor }[]>([]);
+  // The 3 px note edge (design/mockup-note-marker.html F, 2026-11-20), 5 px
+  // before the mark so it sits in the word gap and never over a glyph.
+  const noteEdgeEls = noteEdges.map((e) => (
+    <span
+      key={`note-edge-${e.id}`}
+      aria-hidden="true"
+      data-testid={`note-edge-${e.id}`}
+      className="pointer-events-none absolute rounded-[1px]"
+      style={{ left: e.left, top: e.top, width: e.width, height: e.height, background: NOTE_EDGE_HEX[e.color] }}
+    />
+  ));
+
   const hlAnchorEls = hlAnchors.map((a) => (
     <span
       key={a.id}
@@ -452,6 +536,41 @@ export function MessageBubble({
     // Unterstriche unten aus — in dieser Reihenfolge messen sie das Endergebnis.
     markWideFormulas(root);
     if (highlights) paintMessageHighlights(message.id, root, highlights);
+    {
+      const next: { id: string; left: number; width: number; top: number; height: number; color: HighlightColor }[] = [];
+      if (highlights && notedIds && notedIds.size > 0) {
+        const rootRect = root.getBoundingClientRect();
+        for (const h of highlights) {
+          if (h.messageId !== message.id || !notedIds.has(h.id)) continue;
+          const range = rangeFromOffsets(root, h.startOffset, h.endOffset);
+          const first = range?.getClientRects()[0];
+          if (!first) continue;
+          // Same rule as the PDF (noteEdgeGeometry): next to the mark, and
+          // narrower when the word gap is tight.
+          // The glyph before the mark: skip the spaces (a word-snapped mark
+          // always starts after one), stop at the line break.
+          let prevRight = -Infinity;
+          for (let k = h.startOffset - 1; k >= 0 && k >= h.startOffset - 4; k--) {
+            const prev = rangeFromOffsets(root, k, k + 1);
+            const prevRect = prev?.getClientRects()[0];
+            if (!prevRect) break;
+            if (Math.abs(prevRect.top - first.top) >= first.height / 2) break;
+            if ((prev?.toString() ?? ' ').trim() === '') continue;
+            prevRight = prevRect.right - rootRect.left;
+            break;
+          }
+          const geo = noteEdgeGeometry(first.left - rootRect.left, prevRight);
+          const left = geo.left;
+          const width = geo.width;
+          next.push({ id: h.id, left, width, top: first.top - rootRect.top, height: first.height, color: h.color });
+        }
+      }
+      setNoteEdges((prev) =>
+        prev.length === next.length && prev.every((e, i) => e.id === next[i].id && e.left === next[i].left && e.width === next[i].width && e.top === next[i].top && e.height === next[i].height)
+          ? prev
+          : next,
+      );
+    }
     // Pending-Selektion des offenen Popups: der Besitzer malt sie bei jedem
     // Commit neu, alle anderen räumen nur ihre frühere Besitzerschaft auf.
     paintPendingChatSelection(
@@ -574,6 +693,24 @@ export function MessageBubble({
   // wird nur bei Inhaltsänderung neu erzeugt, der Handler bleibt aktuell.
   const onBranchClickRef = useRef(onBranchClick);
   onBranchClickRef.current = onBranchClick;
+  // A branch-word link UNDER a mark: the mark's popup wins (user decision
+  // 2026-11-22 — "I should see the popup first, then go to the linked chat
+  // like always"). The bare link stays the shortcut where no mark covers it.
+  const branchLinkClick = (e: React.MouseEvent, chatId: string) => {
+    const root = contentRef.current;
+    const mine = highlights?.filter((h) => h.messageId === message.id) ?? [];
+    if (root && onHighlightContextMenu && mine.length > 0) {
+      const hit = highlightAtPoint(root, mine, e.clientX, e.clientY);
+      if (hit) {
+        e.stopPropagation();
+        onHighlightContextMenu(hit, e.clientX, e.clientY);
+        return;
+      }
+    }
+    onBranchClickRef.current?.(chatId, { chatId: message.chat_id, messageId: message.id });
+  };
+  const branchLinkClickRef = useRef(branchLinkClick);
+  branchLinkClickRef.current = branchLinkClick;
   // Dieselbe Ref-Brücke für den Sprung in den eingebetteten Player: der
   // memoizte Baum sieht sonst den Handler vom ersten Rendern.
   const onTimeMarkClickRef = useRef(onTimeMarkClick);
@@ -586,12 +723,20 @@ export function MessageBubble({
   // des Nutzers starb dadurch beim nächsten Commit. Mit stabiler
   // Element-Referenz überspringt React den Teilbaum komplett: der DOM (und
   // damit die Selektion) bleibt stehen, bis sich der INHALT ändert.
+  // remarkBreaks (2026-11-22): a single newline renders as a line break.
+  // Custom instructions that ask for "a section of at most 6 lines" make
+  // the model write exactly that — six lines separated by single newlines
+  // — and CommonMark folds those into ONE paragraph (user report: the
+  // "Dein Deutsch" block came out as one run-on blob). Models never
+  // hard-wrap prose, so the only single newlines in an answer are ones
+  // the model meant as breaks. Math, code and tables are separate nodes
+  // and stay untouched.
   const markdownTree = useMemo(() => {
     if (isUser || !processedContent) return null;
     return (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeKatex, { errorColor: 'var(--color-gray-500, #6b7280)', strict: 'ignore' }]]}
+        remarkPlugins={[remarkGfm, remarkMath, remarkBreaks]}
+        rehypePlugins={[[rehypeKatex, REHYPE_KATEX_OPTIONS]]}
         urlTransform={urlTransform}
         components={{
           ...gfmTableComponents,
@@ -676,11 +821,11 @@ export function MessageBubble({
                 <span
                   role="button"
                   tabIndex={0}
-                  onClick={() => onBranchClickRef.current?.(chatId)}
+                  onClick={(e) => branchLinkClickRef.current(e, chatId)}
                   onKeyDown={e => {
                     if (e.key !== 'Enter' && e.key !== ' ') return;
                     e.preventDefault();
-                    onBranchClickRef.current?.(chatId);
+                    onBranchClickRef.current?.(chatId, { chatId: message.chat_id, messageId: message.id });
                   }}
                   className="text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
                 >
@@ -877,8 +1022,25 @@ export function MessageBubble({
     const attachments = message.attachments || [];
     const images = attachments.filter(a => a.mimetype.startsWith('image/'));
     const others = attachments.filter(a => !a.mimetype.startsWith('image/'));
+    if (reask?.editing) {
+      // The bubble itself becomes the field (mockup-ask-again §02 A), the old
+      // wording quoted inside above an EMPTY field (§05 C, 2026-12-04); the
+      // attachments stay with the question server-side and reappear with
+      // the persisted message once the new answer has started.
+      return (
+        <div className="flex justify-end">
+          <ReaskEditor
+            previous={message.content}
+            onSubmit={reask.onSubmit}
+            onCancel={reask.onCancel}
+            highlightsLost={reask.highlightsLost}
+            voiceRecorderFactory={voiceRecorderFactory}
+          />
+        </div>
+      );
+    }
     return (
-      <div className="flex justify-end">
+      <div className="group flex justify-end">
         {/* min(42rem, 100%): die feste Obergrenze war breiter als die Spalte,
             sobald der Chat neben PDF und Eltern-Kontext steht — die
             rechtsbündige Bubble wuchs dann nach LINKS aus dem Bild heraus
@@ -912,10 +1074,11 @@ export function MessageBubble({
                   href={att.url}
                   target="_blank"
                   rel="noreferrer"
+                  {...overflowTipFromText()}
                   className="inline-flex items-center gap-2 bg-gray-100 hover:bg-gray-200 transition-colors rounded-full px-3 py-1 text-xs text-gray-700"
                 >
                   <span className="font-medium text-blue-600">{att.alias}</span>
-                  <span className="text-gray-500 truncate max-w-[12rem]">{att.filename}</span>
+                  <span data-overflow-label="" className="text-gray-500 truncate max-w-[12rem]">{att.filename}</span>
                 </a>
               ))}
             </div>
@@ -932,7 +1095,10 @@ export function MessageBubble({
                 // an der break-words greifen könnte, und ein einziges langes
                 // Wort schiebt die rechtsbündige Bubble aus der Spalte heraus
                 // (Nutzer-Screenshot 2026-08-09, schmale Chat-Spalte).
-                className="max-w-full bg-gray-100 text-gray-900 select-text"
+                data-bubble="user"
+                className={`max-w-full bg-gray-100 text-gray-900 select-text${
+                  corrSwap ? ` syflo-corr-host syflo-corr-host-${corrSwap.variant}${corrSwap.go ? ' is-go' : ''}` : ''
+                }`}
                 style={{
                   borderRadius: '2rem',
                   padding: '0.75rem 1.125rem',
@@ -942,6 +1108,7 @@ export function MessageBubble({
               >
                 <div ref={contentRef} data-chat-content className="relative">
                   {hlAnchorEls}
+                  {noteEdgeEls}
                   {quote !== null && (
                     // currentColor + Opazität statt fester Grautöne: die
                     // Themes färben die User-Bubble beliebig um (Matrix dunkel,
@@ -986,11 +1153,116 @@ export function MessageBubble({
                   {/* break-words: eine getippte Zeichenkette ohne Leerzeichen
                       ("hellooooosdfsf…") ist sonst ein einziges Wort und
                       sprengt die Bubble. */}
-                  <p className="whitespace-pre-wrap break-words"><MathText text={quote !== null ? rest : message.content} /></p>
+                  {corrSwap ? (
+                    <CorrectionSwap
+                      from={splitLeadingQuote(corrSwap.from).rest}
+                      to={quote !== null ? rest : message.content}
+                      variant={corrSwap.variant}
+                      onGo={corrSwap.setGo}
+                      onDone={corrSwap.finish}
+                    />
+                  ) : (
+                    <p className="whitespace-pre-wrap break-words"><MathText text={quote !== null ? rest : message.content} /></p>
+                  )}
                 </div>
               </div>
             );
           })()}
+          {(() => {
+            const card = message.correction && (message.correction.note || message.correction.words.length > 0) ? (
+              // Question correction (ADR-0019, mockup-german-correction §01 B2):
+              // the bubble above already shows the corrected wording; this card
+              // is the learning part only — one note, the new words as chips.
+              // A wash of the accent, no border, no shadow: a bordered card
+              // under a bubble is a frame in a frame (docs/STYLE.md, cards).
+              // Hidden entirely when there is nothing to learn — never a card
+              // saying "all correct".
+              <div
+                className={`flex w-full flex-col gap-2 rounded-2xl bg-blue-100/40 px-4 py-3 text-[13px] leading-snug text-gray-700${
+                  corrSwap ? ' syflo-content-in' : ''
+                }`}
+                style={corrSwap ? { animationDelay: `${SWAP_CARD_DELAY_MS}ms` } : undefined}
+                data-testid="correction-card"
+              >
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
+                  <Languages size={11} className="shrink-0" aria-hidden />
+                  {S.correction}
+                </div>
+                {message.correction.note && (
+                  <p className="text-[12.5px] text-gray-600" data-testid="correction-note">{message.correction.note}</p>
+                )}
+                {message.correction.words.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {message.correction.words.map((w, i) => (
+                      // One run of text, no flex gap: `die Menge, die Mengen · set`
+                      // reads like a dictionary line (a gap put a space before
+                      // the comma in the running app, 2026-12-04).
+                      <span
+                        key={`${w.word}-${i}`}
+                        className="inline-block whitespace-nowrap rounded-full bg-white px-2 py-0.5 text-[11px] text-gray-700"
+                        data-testid="correction-word"
+                      >
+                        <span className="font-semibold">{w.word}</span>
+                        {w.plural && <span>{`, ${w.plural}`}</span>}
+                        {w.meaning && <span className="text-gray-400">{` · ${w.meaning}`}</span>}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null;
+            const busy = message.correcting || corrSwap ? (
+              // The correction runs before the answer (§02 A): the ring sits in
+              // the row under the bubble, the same row the "Ask differently"
+              // pill uses once the answer is there. Work is happening, so the
+              // ring is honest (`aria-busy`). When the corrected question
+              // arrives it fades for one beat while the row grows into the card.
+              <div
+                className={`flex h-5 justify-end${corrSwap ? ' syflo-corr-busy-gone' : ''}`}
+                data-testid="correction-busy-row"
+              >
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] text-gray-400"
+                  aria-busy={message.correcting ? 'true' : undefined}
+                  data-testid="correction-busy"
+                >
+                  <Loader2 size={11} className="shrink-0 animate-spin" aria-hidden />
+                  {S.correcting}
+                </span>
+              </div>
+            ) : null;
+            // While the swap plays, ring and card share one cell whose height
+            // glides (CorrectionTail): the row under the bubble never changes
+            // size in a step, so the view above it stays still (2026-12-08).
+            if (corrSwap) return <CorrectionTail grow={corrSwap.phase === 'card'} busy={busy} card={card} />;
+            return (
+              <>
+                {card}
+                {busy}
+              </>
+            );
+          })()}
+          {reask && (
+            // The row is always in the layout (mockup-ask-again §01 B): the
+            // pill fades in on hover or focus, the answer below never moves.
+            // `data-[focus-ring]`: the keyboard ring (ADR-0011) gives no DOM
+            // focus — it is an overlay drawn around the item — so the pill
+            // stayed at opacity 0 under it and the user saw a ring around
+            // nothing (user report with picture 2026-12-02, mockup-keyboard-ring
+            // §01 A). The marker the hook paints on the item shows the pill.
+            <div className="flex h-5 justify-end" data-testid="reask-row">
+              <button
+                type="button"
+                onClick={reask.onStart}
+                data-focus-item={`reask-${message.id}`}
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] text-gray-400 opacity-0 transition-opacity hover:bg-gray-100 hover:text-gray-700 focus:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 data-[focus-ring]:opacity-100 data-[focus-ring]:text-gray-700"
+                data-testid="reask-button"
+              >
+                <Pencil size={11} className="shrink-0" />
+                {S.reask}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1507,6 +1779,7 @@ export function MessageBubble({
           <div ref={contentRef} data-chat-content className="relative">
             {markdownTree}
             {hlAnchorEls}
+            {noteEdgeEls}
           </div>
         ) : null}
 
@@ -1748,7 +2021,8 @@ function SourcesList({ sources }: { sources: NonNullable<Message['sources']> }) 
                 href={s.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                title={s.title}
+                data-tip={s.title}
+                data-tip-wrap=""
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-gray-100 hover:bg-gray-200 text-xs text-gray-700 transition-colors"
               >
                 <span className="text-gray-400">{i + 1}.</span>

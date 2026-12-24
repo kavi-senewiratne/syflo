@@ -165,6 +165,9 @@ module.exports = (db) => {
     const row = db.prepare('SELECT id FROM message_highlights WHERE id = ?').get(mhid);
     if (!row) return res.status(404).json({ error: 'highlight not found' });
     db.prepare('DELETE FROM message_highlights WHERE id = ?').run(mhid);
+    // A note lives and dies with its highlight.
+    db.prepare("DELETE FROM notes WHERE highlight_kind = 'chat' AND highlight_id = ?").run(mhid);
+    db.prepare("DELETE FROM highlight_definitions WHERE highlight_kind = 'chat' AND highlight_id = ?").run(mhid);
     res.status(204).end();
   });
 

@@ -184,6 +184,10 @@ describe('the way back from the branch', () => {
     fireEvent.click(screen.getByTestId('trace-back-link'));
     fireEvent.keyDown(screen.getByTestId('trace-back-link'), { key: 'Enter' });
     expect(onBranchedFromClick).toHaveBeenCalledTimes(2);
+    // The clicked link travels along: the thread to the source starts there
+    // (jumpThread.ts, user report 2026-11-20) — on click AND on Enter.
+    expect(onBranchedFromClick).toHaveBeenNthCalledWith(1, screen.getByTestId('trace-back-link'));
+    expect(onBranchedFromClick).toHaveBeenNthCalledWith(2, screen.getByTestId('trace-back-link'));
   });
 
   it('offers no back-link in a root chat', () => {

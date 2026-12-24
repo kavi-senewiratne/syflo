@@ -54,6 +54,8 @@ vi.mock('../api', () => ({
   },
   api: {
     getTree: vi.fn(),
+    listAllNotes: vi.fn().mockResolvedValue([]),
+    listChatNotes: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn(),
     warmupChat: vi.fn().mockResolvedValue(undefined),
     getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -77,6 +79,8 @@ vi.mock('../api', () => ({
     sendMessageStream: vi.fn(),
     regenerateMessage: vi.fn(),
     explainWord: vi.fn(),
+    getHighlightDefinition: vi.fn(),
+    saveHighlightDefinition: vi.fn(),
     listHighlights: vi.fn(),
     listMessageHighlights: vi.fn(),
     createMessageHighlight: vi.fn(),
@@ -497,6 +501,7 @@ describe('App — cloud setup notice (ADR-0008)', () => {
     anthropic_api_key_set: false,
     custom_instructions: '',
     custom_instructions_enabled: true,
+    question_correction_enabled: false,
     tavily_api_key_set: false,
   };
 
@@ -830,6 +835,7 @@ describe('App — smooth reveal of streamed text', () => {
     anthropic_api_key_set: false,
     custom_instructions: '',
     custom_instructions_enabled: true,
+    question_correction_enabled: false,
     tavily_api_key_set: false,
   };
 
@@ -887,6 +893,7 @@ describe('App — provider failover note (ADR-0008)', () => {
     anthropic_api_key_set: false,
     custom_instructions: '',
     custom_instructions_enabled: true,
+    question_correction_enabled: false,
     tavily_api_key_set: false,
   };
 
@@ -1098,7 +1105,7 @@ describe('App — delete a branch from the mind map view', () => {
     // runners render it a tick later (release runs 2026-11-02/03).
     await screen.findByTestId('chat-textarea');
     fireEvent.click(screen.getByLabelText('Switch to Mind Map'));
-    await waitFor(() => expect(screen.getByTestId('mindmap-pane-resizer')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('mindmap-header')).toBeInTheDocument());
   }
 
   /** Right-click a sidebar row and confirm the delete modal. */
@@ -1119,7 +1126,7 @@ describe('App — delete a branch from the mind map view', () => {
     // Selection moved up to the parent…
     await waitFor(() => expect(api.getChat).toHaveBeenLastCalledWith('c1'));
     // …and the mind map is still the view the user is looking at.
-    expect(screen.getByTestId('mindmap-pane-resizer')).toBeInTheDocument();
+    expect(screen.getByTestId('mindmap-header')).toBeInTheDocument();
     // The deleted node is gone from the map/sidebar.
     await waitFor(() => expect(sidebar().queryByText('Rent clause')).not.toBeInTheDocument());
   });
@@ -1133,6 +1140,6 @@ describe('App — delete a branch from the mind map view', () => {
     await deleteViaContextMenu('Lease review');
 
     await waitFor(() => expect(api.deleteChat).toHaveBeenCalledWith('c1'));
-    await waitFor(() => expect(screen.queryByTestId('mindmap-pane-resizer')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByTestId('mindmap-header')).not.toBeInTheDocument());
   });
 });

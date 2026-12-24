@@ -10,6 +10,10 @@
  * Accepts ANY chat id of the tree and resolves the root itself, so the
  * frontend can call it with whatever chat is active.
  *
+ * Every item carries `note` — the user's note on that mark or null
+ * (design/mockup-notes.html, 2026-11-20) — so the drawer can show it under
+ * the quote and filter on it.
+ *
  * Endpoint (mounted at /api in server.js):
  *   GET /api/chats/:chatId/tree-highlights
  */
@@ -36,6 +40,7 @@ function pdfRowToItem(row) {
     pageNumber: row.page_number,
     rects,
     chatId: row.chat_id,
+    note: row.note ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -53,6 +58,7 @@ function chatRowToItem(row) {
     messageId: row.message_id,
     startOffset: row.start_offset,
     endOffset: row.end_offset,
+    note: row.note ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -73,6 +79,7 @@ function videoRowToItem(row) {
     endOffset: row.end_offset,
     startSeconds: row.start_seconds,
     childChatId: row.child_chat_id,
+    note: row.note ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -97,6 +104,7 @@ function htmlRowToItem(row) {
     anchor,
     section: row.section,
     chatId: row.chat_id,
+    note: row.note ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -129,9 +137,11 @@ module.exports = (db) => {
       ? db
           .prepare(
             `SELECT h.id, h.color, h.chat_id, h.created_at, h.updated_at,
-                    tr.paper_id, tr.text, tr.page_number, tr.bbox_json
+                    tr.paper_id, tr.text, tr.page_number, tr.bbox_json,
+                    n.text AS note
                FROM highlights h
                JOIN text_ranges tr ON tr.id = h.text_range_id
+               LEFT JOIN notes n ON n.highlight_kind = 'pdf' AND n.highlight_id = h.id
               WHERE tr.paper_id = ?
               ORDER BY tr.page_number ASC, h.created_at ASC`,
           )
@@ -152,25 +162,31 @@ module.exports = (db) => {
          )
          SELECT mh.id, mh.color, mh.text, mh.start_offset, mh.end_offset,
                 mh.child_chat_id, mh.created_at, mh.updated_at,
-                m.id AS message_id, m.chat_id, c.title AS chat_title
+                m.id AS message_id, m.chat_id, c.title AS chat_title,
+                n.text AS note
            FROM message_highlights mh
            JOIN messages m ON m.id = mh.message_id
            JOIN chats c ON c.id = m.chat_id
            JOIN tree t ON t.id = m.chat_id
+           LEFT JOIN notes n ON n.highlight_kind = 'chat' AND n.highlight_id = mh.id
           ORDER BY t.sort_path ASC, m.created_at ASC, mh.start_offset ASC`,
       )
       .all(root.id)
       .map(chatRowToItem);
 
     // The video's marks, in reading order of the text they sit in.
+    // Both transcript and chapter marks are stored as kind 'transcript' on
+    // the notes side: one table, one kind.
     const videoItems = root.video_id
       ? db
           .prepare(
-            `SELECT id, color, text, video_id, start_offset, end_offset,
-                    start_seconds, source, child_chat_id, created_at, updated_at
-               FROM transcript_highlights
-              WHERE video_id = ?
-              ORDER BY start_offset ASC, created_at ASC`,
+            `SELECT th.id, th.color, th.text, th.video_id, th.start_offset, th.end_offset,
+                    th.start_seconds, th.source, th.child_chat_id, th.created_at, th.updated_at,
+                    n.text AS note
+               FROM transcript_highlights th
+               LEFT JOIN notes n ON n.highlight_kind = 'transcript' AND n.highlight_id = th.id
+              WHERE th.video_id = ?
+              ORDER BY th.start_offset ASC, th.created_at ASC`,
           )
           .all(root.video_id)
           .map(videoRowToItem)
@@ -181,11 +197,12 @@ module.exports = (db) => {
     const htmlItems = root.html_source_id
       ? db
           .prepare(
-            `SELECT id, html_source_id, chat_id, color, anchor_json, section,
-                    created_at, updated_at
-               FROM html_highlights
-              WHERE html_source_id = ?
-              ORDER BY created_at ASC, rowid ASC`,
+            `SELECT hh.id, hh.html_source_id, hh.chat_id, hh.color, hh.anchor_json, hh.section,
+                    hh.created_at, hh.updated_at, n.text AS note
+               FROM html_highlights hh
+               LEFT JOIN notes n ON n.highlight_kind = 'html' AND n.highlight_id = hh.id
+              WHERE hh.html_source_id = ?
+              ORDER BY hh.created_at ASC, hh.rowid ASC`,
           )
           .all(root.html_source_id)
           .map(htmlRowToItem)

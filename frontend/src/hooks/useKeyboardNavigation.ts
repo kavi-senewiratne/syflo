@@ -6,6 +6,8 @@ import {
   type FocusMemory,
   type FocusPosition,
   type Layout,
+  type NavKey,
+  type NavResult,
   type RegionId,
 } from '../keyboard/focusMap';
 import { findItemPieces, readScreen } from '../keyboard/readScreen';
@@ -94,14 +96,161 @@ function ringElement(): HTMLElement {
  * the sidebar tree. Items in a fixed layout (mind-map nodes, menu entries) find
  * none and keep the region as their only bound.
  */
-function scrollClip(el: HTMLElement): DOMRect | null {
+function scrollerOf(el: HTMLElement): HTMLElement | null {
   for (let p: HTMLElement | null = el.parentElement; p && p !== document.body; p = p.parentElement) {
     const style = getComputedStyle(p);
     if (/^(auto|scroll|overlay)$/.test(style.overflowY) || /^(auto|scroll|overlay)$/.test(style.overflowX)) {
-      return p.getBoundingClientRect();
+      return p;
     }
   }
   return null;
+}
+
+function scrollClip(el: HTMLElement): DOMRect | null {
+  return scrollerOf(el)?.getBoundingClientRect() ?? null;
+}
+
+/** The window an item is seen through: its scroller, or the viewport. */
+function windowOf(el: HTMLElement): DOMRect {
+  return scrollClip(el) ?? new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+}
+
+function union(pieces: readonly HTMLElement[]): { top: number; bottom: number } {
+  const rects = pieces.map(p => p.getBoundingClientRect());
+  return { top: Math.min(...rects.map(r => r.top)), bottom: Math.max(...rects.map(r => r.bottom)) };
+}
+
+// An item this much taller than its window never fits, so it is shown from one
+// edge and paged through (see scrollIntoView and pageThrough).
+const TALL_FRACTION = 0.9;
+// One arrow press on a tall item turns this much of its window — a page with
+// an overlap, so no line is lost between two presses.
+const PAGE_FRACTION = 0.8;
+// The gap the ring keeps from the window's edge when scrolled into view —
+// `scroll-margin` in index.css, read here so "the end is in sight" means the
+// same thing as "scrolled into view".
+const SCROLL_MARGIN_PX = 28;
+
+/** Where a tall item lands when the ring arrives on it. */
+type Landing = 'start' | 'end';
+
+function isTall(pieces: readonly HTMLElement[]): boolean {
+  const first = pieces[0];
+  if (!first) return false;
+  const { top, bottom } = union(pieces);
+  return bottom - top > windowOf(first).height * TALL_FRACTION;
+}
+
+/**
+ * The last page turned, so the next press knows which part of the screen is
+ * NEW: an item that was fully on screen before the turn was walkable then and
+ * is not offered again. Cleared when the ring lands on another item.
+ */
+let lastTurn: { item: string; by: number } | null = null;
+
+/**
+ * On an item taller than its window, `↓` and `↑` first page through the item
+ * and only move on once its far edge is in sight (user report with picture
+ * 2026-12-02: a long answer showed its first screen, and the next `↓` jumped
+ * to the question stepper — the rest of the answer was unreachable from the
+ * keyboard; mockup-keyboard-ring §02 A). Returns true when the press was spent
+ * on scrolling, so the caller does not move the ring.
+ */
+function pageThrough(key: NavKey, item: string, pieces: readonly HTMLElement[]): boolean {
+  if (key !== 'ArrowDown' && key !== 'ArrowUp') return false;
+  const first = pieces[0];
+  if (!first) return false;
+  const seen = windowOf(first);
+  const { top, bottom } = union(pieces);
+  if (bottom - top <= seen.height * TALL_FRACTION) return false;
+  const page = seen.height * PAGE_FRACTION;
+  const hidden = key === 'ArrowDown'
+    ? bottom - (seen.bottom - SCROLL_MARGIN_PX)
+    : (seen.top + SCROLL_MARGIN_PX) - top;
+  if (hidden <= 1) return false;
+  const by = Math.min(page, hidden);
+  (scrollerOf(first) ?? window).scrollBy({ top: key === 'ArrowDown' ? by : -by });
+  lastTurn = { item, by };
+  return true;
+}
+
+type PagedResult = NavResult | { kind: 'page'; to: FocusPosition | null };
+
+/**
+ * `↓` / `↑` walk what is on the screen. On a tall item — or on an item nested
+ * inside one, a branch link in a long answer — the next stop is the next
+ * nested item that is on screen AND new since the last page turn; failing
+ * that, the press turns a page of the tall item (`page`, with `to` set when
+ * the ring goes back onto the tall item from the nested one); and once the
+ * far edge is in sight the ring leaves the tall item, past the nested rows it
+ * already walked, which come after it in reading order and would otherwise
+ * pull the ring 1700 px back up (measured 2026-12-02). Arriving from outside
+ * onto a nested item that is off screen lands on the tall item instead, so
+ * `↑` off the stepper shows the END of the answer, not a link in its middle.
+ */
+function navigateOrPage(
+  key: NavKey,
+  position: FocusPosition,
+  layout: Layout,
+  memory: FocusMemory,
+): PagedResult {
+  if (key !== 'ArrowDown' && key !== 'ArrowUp') return navigate(key, position, layout, memory);
+  const { region } = position;
+  const piecesOf = (item: string) => findItemPieces(region, item);
+  const parentOf = (el: HTMLElement) =>
+    el.parentElement?.closest<HTMLElement>('[data-focus-item]')?.dataset.focusItem ?? null;
+  const tallParentOf = (el: HTMLElement): string | null => {
+    const parent = parentOf(el);
+    return parent && isTall(piecesOf(parent)) ? parent : null;
+  };
+  const targetOf = (r: NavResult): HTMLElement | null =>
+    r.kind === 'move' && r.to.region === region ? piecesOf(r.to.item)[0] ?? null : null;
+  const fullyOn = (el: HTMLElement, seen: DOMRect) => {
+    const r = el.getBoundingClientRect();
+    return r.top >= seen.top && r.bottom <= seen.bottom;
+  };
+
+  const cur = piecesOf(position.item)[0];
+  if (!cur) return navigate(key, position, layout, memory);
+  const hostItem = isTall(piecesOf(position.item)) ? position.item : tallParentOf(cur);
+  if (!hostItem) {
+    const result = navigate(key, position, layout, memory);
+    const target = targetOf(result);
+    const tall = target && tallParentOf(target);
+    if (target && tall && !fullyOn(target, windowOf(target))) {
+      return { kind: 'move', to: { region, item: tall } };
+    }
+    return result;
+  }
+
+  const host = piecesOf(hostItem);
+  const seen = windowOf(host[0]);
+  const nestedIds = (layout.columns.find(c => c.id === region)?.items ?? [])
+    .filter(id => id !== hostItem && host.some(h => { const el = piecesOf(id)[0]; return el && h !== el && h.contains(el); }));
+  const turned = lastTurn?.item === hostItem ? lastTurn.by : Infinity;
+  const fresh = (id: string) => {
+    const el = piecesOf(id)[0];
+    if (!el || !fullyOn(el, seen)) return false;
+    const r = el.getBoundingClientRect();
+    return key === 'ArrowDown' ? r.top >= seen.bottom - turned : r.bottom <= seen.top + turned;
+  };
+  const at = nestedIds.indexOf(position.item);
+  const ahead = key === 'ArrowDown'
+    ? nestedIds.slice(at + 1)
+    : nestedIds.slice(0, at < 0 ? nestedIds.length : at).reverse();
+  const next = ahead.find(fresh);
+  if (next) return { kind: 'move', to: { region, item: next } };
+  if (pageThrough(key, hostItem, host)) {
+    return { kind: 'page', to: hostItem === position.item ? null : { region, item: hostItem } };
+  }
+  // Leave the tall item, from its own place in the reading order.
+  let result = navigate(key, { region, item: hostItem }, layout, memory);
+  let target = targetOf(result);
+  while (result.kind === 'move' && target && nestedIds.includes(result.to.item)) {
+    result = navigate(key, result.to, layout, memory);
+    target = targetOf(result);
+  }
+  return result;
 }
 
 function hiddenClip(el: HTMLElement): DOMRect | null {
@@ -171,7 +320,7 @@ function drawRing(pieces: readonly HTMLElement[]): void {
  * scrolls and always ends with both edges clear — `scroll-margin` in index.css
  * supplies the gap.
  */
-function scrollIntoView(pieces: readonly HTMLElement[]): void {
+function scrollIntoView(pieces: readonly HTMLElement[], landing: Landing = 'start', fresh = true): void {
   const ordered = [...pieces].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   const first = ordered[0];
   const last = ordered[ordered.length - 1];
@@ -188,10 +337,19 @@ function scrollIntoView(pieces: readonly HTMLElement[]): void {
   // viewport is far taller than the video pane's list, so measuring against it
   // left a tall block scrolled to the middle and the ring drew a straight line
   // through its text at both edges (user report with picture 2026-08-17).
-  const union = last.getBoundingClientRect().bottom - first.getBoundingClientRect().top;
-  const seenThrough = scrollClip(first)?.height ?? window.innerHeight;
-  if (union > seenThrough * 0.9) {
-    first.scrollIntoView({ block: 'start' });
+  // Which edge: the one the ring came from. Arriving from below (`↑` off the
+  // stepper) shows the end of a long answer, so paging up continues the read
+  // backwards; arriving from above shows the start, as before (2026-12-02).
+  // And only when the ring has just ARRIVED on the item (`fresh`): this runs
+  // on every render, and while the user pages through the item a streaming
+  // answer or a ticking clock must not snap it back to its first screen.
+  const seen = windowOf(first);
+  const { top, bottom } = union(pieces);
+  if (bottom - top > seen.height * TALL_FRACTION) {
+    if (fresh) {
+      if (landing === 'end') last.scrollIntoView({ block: 'end' });
+      else first.scrollIntoView({ block: 'start' });
+    }
     restore();
     return;
   }
@@ -282,6 +440,11 @@ export function useKeyboardNavigation(options: KeyboardNavigationOptions): Focus
   // dying, so the keyboard journey continues (user request 2026-09-12). Kept
   // short so an unrelated later disappearance cannot teleport the ring.
   const activatedAt = useRef(0);
+  // Which edge of a too-tall item the ring lands on: the one it came from.
+  const landing = useRef<Landing>('start');
+  // The item the last paint was for, so a re-render on the same item is told
+  // apart from the ring arriving on it.
+  const paintedFor = useRef<string | null>(null);
 
   // Read through a ref so the window listener is installed once and still sees
   // the current screen — re-binding it on every render would drop keystrokes
@@ -304,12 +467,18 @@ export function useKeyboardNavigation(options: KeyboardNavigationOptions): Focus
       // beats asking every component that can open one to remember to report
       // it (user report 2026-08-11: Escape dropped the ring instead of
       // closing the attach menu).
-      const escapeTaken = latest.current.escapeTaken || !!document.querySelector('[role="menu"]');
       // Ask the browser where the focus is rather than trusting this hook's
       // own state: a user who clicks into the composer while the ring is out
       // in the structure must get their arrow keys back (found in the running
       // app, 2026-08-10). The ring goes with them.
       const typing = isTextField(document.activeElement);
+      // A field that handles Escape itself (the note field reverts its draft)
+      // keeps it: this capture listener runs before the field's own handler,
+      // and blurring the field here saved an emptied note as a deletion
+      // (found in the running app 2026-11-21).
+      const fieldOwnsEscape = typing && document.activeElement?.hasAttribute('data-owns-escape');
+      const escapeTaken =
+        latest.current.escapeTaken || !!document.querySelector('[role="menu"]') || !!fieldOwnsEscape;
       const position = typing ? null : focusRef.current;
       // Typing in the MAIN composer puts the ring away — the user left the
       // structure. Typing in a dialog's field must NOT: the ring holds the
@@ -339,6 +508,7 @@ export function useKeyboardNavigation(options: KeyboardNavigationOptions): Focus
         // Leaving the composer means leaving it: the text field must give up
         // the caret, or the next arrow key would still be moving it.
         (document.activeElement as HTMLElement | null)?.blur?.();
+        landing.current = 'start';
         remember(next);
         glowPending.current = true;
         setFocus(next);
@@ -365,7 +535,18 @@ export function useKeyboardNavigation(options: KeyboardNavigationOptions): Focus
         return;
       }
 
-      const result = navigate(command.key, position, layout, memory.current);
+      landing.current = command.key === 'ArrowUp' ? 'end' : 'start';
+      const result = navigateOrPage(command.key, position, layout, memory.current);
+      if (result.kind === 'page') {
+        if (result.to) {
+          // Back onto the tall item from a nested one, without re-landing on
+          // its edge: the page just turned is where the reader is.
+          paintedFor.current = `${result.to.region}/${result.to.item}`;
+          remember(result.to);
+          setFocus(result.to);
+        }
+        return;
+      }
       if (result.kind === 'toggle') {
         latest.current.onToggleNode(result.item, result.expanded);
       } else if (result.kind === 'move') {
@@ -456,6 +637,7 @@ export function useKeyboardNavigation(options: KeyboardNavigationOptions): Focus
     painted.current = [];
     if (!focus) {
       hideRing();
+      paintedFor.current = null;
       return;
     }
     // Scoped to the region: the mind map and the sidebar key their items by
@@ -582,7 +764,11 @@ export function useKeyboardNavigation(options: KeyboardNavigationOptions): Focus
     // had happened. That flicker is what made the ring glow at every step
     // through the transcript: display:none and back restarts the animation
     // (user report 2026-08-17).
-    scrollIntoView(pieces);
+    const key = `${focus.region}/${focus.item}`;
+    const fresh = paintedFor.current !== key;
+    paintedFor.current = key;
+    if (fresh) lastTurn = null;
+    scrollIntoView(pieces, landing.current, fresh);
     drawRing(pieces);
     // domVersion is read so a menu appearing re-runs this effect.
     void domVersion;

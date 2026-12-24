@@ -76,6 +76,42 @@ describe('summary cache schema', () => {
 describe('ensureChatSummary', () => {
   const { ensureChatSummary } = require('../ancestor-context');
 
+  it('names the language of a German chat first and last in the user turn (2026-11-22)', async () => {
+    // gemma4:12b summarized an all-German chat in English although the
+    // system line asks for the conversation's language; that summary then
+    // pulled a branch's German question into an English answer.
+    insertChat({ id: 'c-de', title: 'Alpha' });
+    insertMessage('c-de', 'user', 'Warum ist das Minuszeichen in der Formel wichtig?');
+    insertMessage('c-de', 'assistant', 'Das Minuszeichen öffnet die Tür für die Bewegung in Richtung Gefahr.');
+    mockSummaryReply('Zusammenfassung.');
+
+    await ensureChatSummary(db, 'c-de');
+
+    const userMsg = mockCreate.mock.calls[0][0].messages.find(m => m.role === 'user').content;
+    expect(userMsg).toMatch(/^\[Diese Unterhaltung ist deutsch/);
+    expect(userMsg).toContain('Warum ist das Minuszeichen');
+    expect(userMsg).toMatch(/in German, the language of this conversation[^]*\]$/);
+  });
+
+  it('names English for an English chat and nothing without a signal', async () => {
+    insertChat({ id: 'c-en', title: 'Attention' });
+    insertMessage('c-en', 'user', 'What is the role of the softmax here?');
+    insertMessage('c-en', 'assistant', 'It turns the scores into a distribution over the tokens.');
+    mockSummaryReply('Summary.');
+    await ensureChatSummary(db, 'c-en');
+    const en = mockCreate.mock.calls[0][0].messages.find(m => m.role === 'user').content;
+    expect(en).toMatch(/^\[This conversation is in English/);
+    expect(en).toContain('in English, the language of this conversation');
+
+    insertChat({ id: 'c-none', title: 'Code' });
+    insertMessage('c-none', 'user', 'x = 1');
+    insertMessage('c-none', 'assistant', 'y = 2');
+    mockSummaryReply('Summary.');
+    await ensureChatSummary(db, 'c-none');
+    const none = mockCreate.mock.calls[1][0].messages.find(m => m.role === 'user').content;
+    expect(none).toBe('user: x = 1\nassistant: y = 2');
+  });
+
   it('generates a summary from the chat transcript and caches it', async () => {
     insertChat({ id: 'c1', title: 'Transformers' });
     insertMessage('c1', 'user', 'What is attention?');

@@ -151,6 +151,9 @@ module.exports = (db) => {
   router.delete('/transcript-highlights/:thid', (req, res) => {
     const info = db.prepare('DELETE FROM transcript_highlights WHERE id = ?').run(req.params.thid);
     if (info.changes === 0) return res.status(404).json({ error: 'highlight not found' });
+    // A note lives and dies with its highlight.
+    db.prepare("DELETE FROM notes WHERE highlight_kind = 'transcript' AND highlight_id = ?").run(req.params.thid);
+    db.prepare("DELETE FROM highlight_definitions WHERE highlight_kind = 'transcript' AND highlight_id = ?").run(req.params.thid);
     res.status(204).end();
   });
 

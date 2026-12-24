@@ -19,7 +19,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, List } from 'lucide-react';
 import { useStrings } from '../../strings';
-import { MathText } from '../MathText';
+import { MathText, plainMathText } from '../MathText';
+import { overflowTip } from '../../overflowTip';
 import type { QuestionEntry } from '../../chat/questionNav';
 
 interface ButtonProps {
@@ -36,7 +37,7 @@ export function QuestionNavButton({ questions, activeIndex, onJump }: ButtonProp
   const activeItemRef = useRef<HTMLButtonElement>(null);
 
   // Schließen per Esc und Außenklick — gleiches Muster wie das
-  // HighlightActionsMenu (mousedown erst im nächsten Tick anhängen, damit
+  // FloatingPopup (mousedown erst im nächsten Tick anhängen, damit
   // der öffnende Klick das Popover nicht sofort wieder schließt).
   useEffect(() => {
     if (!open) return;
@@ -108,6 +109,7 @@ export function QuestionNavButton({ questions, activeIndex, onJump }: ButtonProp
                   role="menuitem"
                   data-testid={`question-nav-item-${q.messageId}`}
                   aria-current={isActive ? 'true' : undefined}
+                  {...overflowTip(plainMathText(q.text), { wide: true })}
                   onClick={() => {
                     setOpen(false);
                     onJump(q.messageId);
@@ -124,6 +126,7 @@ export function QuestionNavButton({ questions, activeIndex, onJump }: ButtonProp
                     {i + 1}
                   </span>
                   <span
+                    data-overflow-label=""
                     className={`line-clamp-2 min-w-0 ${q.quoteOnly ? 'italic' : ''} ${
                       isActive ? 'font-medium text-blue-700' : 'text-gray-700'
                     }`}

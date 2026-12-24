@@ -67,3 +67,31 @@ describe('branchSourceJump', () => {
     expect(branchSourceJump('branch', { pdfHighlights: [], parentHighlights: [] })).toBeNull();
   });
 });
+
+describe('branchSourceJump with a remembered door (2026-11-22)', () => {
+  it('follows the chat mark the user entered through although the PDF would rank first', () => {
+    const jump = branchSourceJump(
+      'branch',
+      { pdfHighlights: [pdfHighlight('h2', 'branch')], parentHighlights: [chatHighlight('mh1', 'branch')] },
+      { kind: 'chat', highlightId: 'mh1' },
+    );
+    expect(jump).toMatchObject({ kind: 'chat', highlightId: 'mh1' });
+  });
+
+  it('falls back to the rank when the remembered mark is gone or belongs elsewhere', () => {
+    const sources = { pdfHighlights: [pdfHighlight('h2', 'branch')], parentHighlights: [chatHighlight('mh1', 'other')] };
+    expect(branchSourceJump('branch', sources, { kind: 'chat', highlightId: 'gone' })).toEqual({ kind: 'pdf', highlightId: 'h2' });
+    expect(branchSourceJump('branch', sources, { kind: 'chat', highlightId: 'mh1' })).toEqual({ kind: 'pdf', highlightId: 'h2' });
+  });
+});
+
+describe('branchSourceJump with a branch-word link as the door', () => {
+  it('leads back to the message the link sat in', () => {
+    const jump = branchSourceJump(
+      'branch',
+      { pdfHighlights: [pdfHighlight('h2', 'branch')], parentHighlights: [] },
+      { kind: 'word', chatId: 'root', messageId: 'm7' },
+    );
+    expect(jump).toEqual({ kind: 'message', chatId: 'root', messageId: 'm7' });
+  });
+});

@@ -103,6 +103,13 @@ describe('bridge messages page -> parent', () => {
     expect(ofType('selection-cleared')).toHaveLength(1);
   });
 
+  test('reports every mousedown as pointer-down (the parent cannot see clicks in the frame)', async () => {
+    const { w, doc, ofType } = await load(PAGE);
+    doc.querySelectorAll('p')[0].dispatchEvent(new w.MouseEvent('mousedown', { bubbles: true }));
+    await tick();
+    expect(ofType('pointer-down')).toHaveLength(1);
+  });
+
   test('reports the current section when it changes', async () => {
     const { w, doc, ofType } = await load(PAGE);
     const hs = doc.querySelectorAll('h1,h2,h3');
@@ -202,23 +209,140 @@ describe('bridge commands parent -> page', () => {
     expect(store.get('syflo-hl-yellow').ranges[0].toString()).toBe('beta');
   });
 
-  test('scroll-to-section scrolls the heading with that index', async () => {
-    const { doc, send } = await load(PAGE);
+  // The page is scrolled with scrollTo on the scroller, never scrollIntoView:
+  // that is a no-op in the sandboxed cross-origin frame (Chromium, 2026-12-02).
+  function spyScroll(doc) {
     const spy = jest.fn();
-    doc.querySelectorAll('h1,h2,h3').forEach((h) => { h.scrollIntoView = () => spy(h.textContent); });
+    doc.documentElement.scrollTo = spy;
+    return spy;
+  }
+
+  test('scroll-to-section scrolls the document smoothly to the heading with that index', async () => {
+    const { doc, send } = await load(PAGE);
+    const spy = spyScroll(doc);
+    doc.querySelectorAll('h1,h2,h3')[2].getBoundingClientRect = () => ({ top: 640, left: 0, right: 0, bottom: 660, width: 0, height: 20 });
     send({ type: 'scroll-to-section', token: TOKEN, index: 2 });
-    expect(spy).toHaveBeenCalledWith('Third');
+    expect(spy).toHaveBeenCalledWith({ top: 640, behavior: 'smooth' });
   });
 
   test('scroll-to-anchor scrolls to the quote and flashes it; a missing quote is reported', async () => {
     const { doc, send, ofType } = await load(PAGE);
-    const spy = jest.fn();
-    doc.querySelectorAll('p').forEach((p) => { p.scrollIntoView = () => spy(p.textContent); });
+    const spy = spyScroll(doc);
     send({ type: 'scroll-to-anchor', token: TOKEN, anchor: { exact: 'theta', prefix: 'Eta ', suffix: '.' } });
-    expect(spy).toHaveBeenCalledWith('Eta theta.');
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
     expect(doc.querySelector('mark[data-syflo-flash]').textContent).toBe('theta');
     send({ type: 'scroll-to-anchor', token: TOKEN, anchor: { exact: 'gone', prefix: '', suffix: '' } });
     expect(ofType('anchor-not-found')).toHaveLength(1);
+  });
+
+  test('jump-to-anchor scrolls, waits for the page to stand still and answers with the boxes; no in-page flash', async () => {
+    const { doc, send, ofType } = await load(PAGE);
+    // jsdom has no layout: hand the text node's sub-range one box, 1000 px down
+    // in a 600 px tall window — centred means scrolling by 1000 - (600 - 16) / 2;
+    // once scrolled, the box sits at the window's middle.
+    let scrolled = false;
+    const spy = jest.fn(() => { scrolled = true; });
+    doc.documentElement.scrollTo = spy;
+    const proto = doc.createRange().constructor.prototype;
+    proto.getClientRects = function () { return [{ left: 5, top: 10, right: 85, bottom: 26, width: 80, height: 16 }]; };
+    proto.getBoundingClientRect = function () { const top = scrolled ? 292 : 1000; return { left: 5, top, right: 85, bottom: top + 16, width: 80, height: 16 }; };
+    Object.defineProperty(doc.defaultView, 'innerHeight', { value: 600, configurable: true });
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'jump-7', anchor: { exact: 'theta', prefix: 'Eta ', suffix: '.' } });
+    expect(spy).toHaveBeenCalledWith({ top: 1000 - (600 - 16) / 2, behavior: 'smooth' });
+    expect(ofType('anchor-in-view')).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(ofType('anchor-in-view')).toEqual([
+      expect.objectContaining({ id: 'jump-7', rects: [{ left: 5, top: 10, width: 80, height: 16 }] }),
+    ]);
+    expect(doc.querySelector('mark[data-syflo-flash]')).toBeNull();
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'jump-8', anchor: { exact: 'gone', prefix: '', suffix: '' } });
+    expect(ofType('anchor-not-found')).toHaveLength(1);
+    delete proto.getClientRects;
+    delete proto.getBoundingClientRect;
+  });
+
+  // The halo over the frame runs on after the arrival; when the page scrolls
+  // under it, the quote's boxes are reported again so the halo can follow
+  // (user report 2026-12-15: the glow moved with the scroll).
+  test('after anchor-in-view, every scroll reports the quote\'s boxes again as anchor-rects', async () => {
+    const { w, doc, send, ofType } = await load(PAGE);
+    doc.documentElement.scrollTo = jest.fn();
+    const proto = doc.createRange().constructor.prototype;
+    let top = 10;
+    proto.getClientRects = function () { return [{ left: 5, top, right: 85, bottom: top + 16, width: 80, height: 16 }]; };
+    proto.getBoundingClientRect = function () { return { left: 5, top: 292, right: 85, bottom: 308, width: 80, height: 16 }; };
+    Object.defineProperty(doc.defaultView, 'innerHeight', { value: 600, configurable: true });
+    const frame = () => new Promise((r) => w.requestAnimationFrame(() => r()));
+    // No jump yet: a scroll reports nothing.
+    w.dispatchEvent(new w.Event('scroll'));
+    await frame();
+    expect(ofType('anchor-rects')).toHaveLength(0);
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'jump-9', anchor: { exact: 'theta', prefix: 'Eta ', suffix: '.' } });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(ofType('anchor-in-view')).toHaveLength(1);
+    // The page scrolls 40 px during the glow: one report per frame, fresh boxes.
+    top = 50;
+    w.dispatchEvent(new w.Event('scroll'));
+    w.dispatchEvent(new w.Event('scroll'));
+    await frame();
+    expect(ofType('anchor-rects')).toEqual([
+      expect.objectContaining({ id: 'jump-9', rects: [{ left: 5, top: 50, width: 80, height: 16 }] }),
+    ]);
+    // A scroll inside a nested scroller bubbles too (capture listener).
+    top = 70;
+    doc.querySelector('p').dispatchEvent(new w.Event('scroll'));
+    await frame();
+    expect(ofType('anchor-rects')).toHaveLength(2);
+    expect(ofType('anchor-rects')[1].rects[0].top).toBe(70);
+    // A resize moves the boxes as well (the column narrows, lines rewrap).
+    top = 90;
+    w.dispatchEvent(new w.Event('resize'));
+    await frame();
+    expect(ofType('anchor-rects')).toHaveLength(3);
+    expect(ofType('anchor-rects')[2].rects[0].top).toBe(90);
+    // A newer jump ends the old one's reports.
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'jump-10', anchor: { exact: 'Alpha', prefix: '', suffix: ' beta' } });
+    w.dispatchEvent(new w.Event('scroll'));
+    await frame();
+    expect(ofType('anchor-rects')).toHaveLength(3);
+    delete proto.getClientRects;
+    delete proto.getBoundingClientRect;
+  });
+
+  test('jump-to-anchor opens the closed <details> the quote is folded into', async () => {
+    const { doc, send, ofType } = await load('<details><summary>Level 2</summary><details><summary>Level 3</summary><p>Eta theta.</p></details></details>');
+    spyScroll(doc);
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'j', anchor: { exact: 'theta', prefix: 'Eta ', suffix: '.' } });
+    expect([...doc.querySelectorAll('details')].map((d) => d.open)).toEqual([true, true]);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(ofType('anchor-in-view')).toHaveLength(1);
+  });
+
+  test('jump-to-anchor aims again while the page still grows under the scroll (a fold opening, MathJax)', async () => {
+    const { doc, send, ofType } = await load(PAGE);
+    // The first scroll lands short: the quote is still 500 px below the window.
+    let shots = 0;
+    doc.documentElement.scrollTo = jest.fn(() => { shots++; });
+    const proto = doc.createRange().constructor.prototype;
+    proto.getClientRects = function () { return [{ left: 5, top: 10, right: 85, bottom: 26, width: 80, height: 16 }]; };
+    proto.getBoundingClientRect = function () { const top = shots >= 2 ? 292 : shots === 1 ? 1100 : 1000; return { left: 5, top, right: 85, bottom: top + 16, width: 80, height: 16 }; };
+    Object.defineProperty(doc.defaultView, 'innerHeight', { value: 600, configurable: true });
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'j', anchor: { exact: 'theta', prefix: 'Eta ', suffix: '.' } });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(shots).toBe(2);
+    expect(ofType('anchor-in-view')).toHaveLength(1);
+    delete proto.getClientRects;
+    delete proto.getBoundingClientRect;
+  });
+
+  test('a second jump cancels the answer of the first', async () => {
+    const { doc, send, ofType } = await load(PAGE);
+    spyScroll(doc);
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'a', anchor: { exact: 'theta', prefix: 'Eta ', suffix: '.' } });
+    send({ type: 'jump-to-anchor', token: TOKEN, id: 'b', anchor: { exact: 'Alpha', prefix: '', suffix: ' beta' } });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(ofType('anchor-in-view').map((m) => m.id)).toEqual(['b']);
   });
 
   test('clear-selection empties the page selection', async () => {
@@ -298,3 +422,49 @@ describe('links in the page', () => {
   });
 });
 
+describe('bookmark (ADR-0022)', () => {
+  test('probe-bookmark answers the gap at a block, with a short anchor that resolves', async () => {
+    const { send, ofType, doc } = await load(PAGE);
+    send({ token: TOKEN, type: 'probe-bookmark', x: 10, y: 10 });
+    await tick();
+    const [m] = ofType('bookmark-probe');
+    expect(m).toBeTruthy();
+    expect(m.anchor).toMatchObject({ side: expect.stringMatching(/^(before|after)$/) });
+    expect(m.anchor.anchor.exact.length).toBeGreaterThan(0);
+    expect(m.anchor.anchor.exact.length).toBeLessThanOrEqual(120);
+    expect(m.rect).toEqual(expect.objectContaining({ height: 0 }));
+    // The anchor finds its block again.
+    const A = require('../bridge/anchor.js');
+    const range = A.resolveAnchor(doc.body, m.anchor.anchor);
+    expect(range).toBeTruthy();
+  });
+
+  test('set-bookmark reports the line rect, null when the anchor is gone, and jump answers in view', async () => {
+    const { send, ofType, doc } = await load(PAGE);
+    const anchor = { exact: 'Delta epsilon zeta.', prefix: 'Second ', suffix: ' Third Eta theta.' };
+    send({ token: TOKEN, type: 'set-bookmark', anchor: { anchor, side: 'after' } });
+    await tick();
+    expect(ofType('bookmark-rect')).toHaveLength(1);
+    expect(ofType('bookmark-rect')[0].rect).toEqual(expect.objectContaining({ height: 0 }));
+
+    send({ token: TOKEN, type: 'jump-to-bookmark', id: 'j1' });
+    await new Promise((r) => setTimeout(r, 400));
+    const inView = ofType('bookmark-in-view');
+    expect(inView).toHaveLength(1);
+    expect(inView[0]).toMatchObject({ id: 'j1', rect: expect.objectContaining({ height: 0 }) });
+
+    // The paragraph disappears: the next report says so.
+    const p = Array.from(doc.querySelectorAll('p')).find((el) => el.textContent === 'Delta epsilon zeta.');
+    p.parentNode.removeChild(p);
+    send({ token: TOKEN, type: 'set-bookmark', anchor: { anchor, side: 'after' } });
+    await tick();
+    expect(ofType('bookmark-rect').pop().rect).toBeNull();
+    send({ token: TOKEN, type: 'jump-to-bookmark', id: 'j2' });
+    await tick();
+    expect(ofType('bookmark-not-found')).toHaveLength(1);
+    // set-bookmark with null clears it.
+    send({ token: TOKEN, type: 'set-bookmark', anchor: null });
+    await tick();
+    expect(ofType('bookmark-rect').pop().rect).toBeNull();
+  });
+});

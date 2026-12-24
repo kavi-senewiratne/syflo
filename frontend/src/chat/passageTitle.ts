@@ -20,6 +20,7 @@
  */
 
 import katex from 'katex';
+import { KATEX_OPTIONS } from '../markdown/katexOptions';
 import { api } from '../api';
 
 /**
@@ -34,7 +35,7 @@ export function mathRenders(text: string): boolean {
   return spans.every((span) => {
     const expr = span.replace(/^\$\$?/, '').replace(/\$\$?$/, '');
     try {
-      katex.renderToString(expr, { throwOnError: true, displayMode: false });
+      katex.renderToString(expr, { ...KATEX_OPTIONS, throwOnError: true, displayMode: false });
       return true;
     } catch {
       return false;

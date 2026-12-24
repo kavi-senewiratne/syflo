@@ -10,7 +10,7 @@
  * The API client is mocked; App, ChatArea and VideoPane are real.
  */
 
-import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import App, { AUTO_CONTINUE_MAX, AUTO_CONTINUE_CEILING, AUTO_CONTINUE_ERROR_RETRIES, autoContinueMaxRounds } from '../App';
 import type { Chat, ChatDetail, Message, Video } from '../types';
@@ -34,6 +34,9 @@ vi.mock('../api', () => ({
   StreamFailedError: class StreamFailedError extends Error {},
   api: {
     getTree: vi.fn(),
+    listTreeHighlights: vi.fn().mockResolvedValue([]),
+    listAllNotes: vi.fn().mockResolvedValue([]),
+    listChatNotes: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn(),
     warmupChat: vi.fn().mockResolvedValue(undefined),
     getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -57,6 +60,8 @@ vi.mock('../api', () => ({
     updateTranscriptHighlight: vi.fn(),
     deleteTranscriptHighlight: vi.fn(),
     explainWord: vi.fn(),
+    getHighlightDefinition: vi.fn(),
+    saveHighlightDefinition: vi.fn(),
     listHighlights: vi.fn(),
     listMessageHighlights: vi.fn(),
     createMessageHighlight: vi.fn(),
@@ -538,7 +543,9 @@ describe('App — removing a saved transcript mark', () => {
   // Nutzer-Report 2026-09-10: eine gespeicherte Markierung ließ sich im
   // Transcript nicht wieder anklicken und entfernen — Chat und PDF konnten
   // das längst. Der Klick öffnet jetzt dasselbe Aktionsmenü.
-  it('click on the mark opens the actions menu; delete removes it', async () => {
+  // Since 2026-11-20 the click opens the selection popup; its trash deletes a
+  // bare mark at once.
+  it('click on the mark opens the popup; its trash removes the mark', async () => {
     vi.mocked(api.listTranscriptHighlights).mockResolvedValue([
       {
         id: 'th9', videoId: 'v1', color: 'green', text: 'kind of zip file',
@@ -555,8 +562,7 @@ describe('App — removing a saved transcript mark', () => {
     const mark = await screen.findByTestId('transcript-highlight');
     fireEvent.click(mark, { clientX: 50, clientY: 80 });
 
-    const menu = await screen.findByTestId('highlight-actions-menu');
-    fireEvent.click(within(menu).getByText(/Delete highlight|Highlight löschen/));
+    fireEvent.click(await screen.findByTestId('popup-delete-highlight'));
 
     await waitFor(() => expect(api.deleteTranscriptHighlight).toHaveBeenCalledWith('th9'));
     await waitFor(() =>
@@ -761,7 +767,9 @@ describe('App — keyboard navigation reaches the video column', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    // Umschalter, Transkript-Knopf, erstes Kapitel, zweites Kapitel.
+    // Bookmark icon (ADR-0022), view switch, transcript button, first
+    // chapter, second chapter.
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     fireEvent.keyDown(window, { key: 'ArrowDown' });
@@ -780,6 +788,8 @@ describe('App — keyboard navigation reaches the video column', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     fireEvent.keyDown(window, { key: 'ArrowRight' });
+    // Past the bookmark icon (ADR-0022) and the chapters switch.
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     fireEvent.keyDown(window, { key: 'Enter' });
 

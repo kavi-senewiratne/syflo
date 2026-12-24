@@ -44,6 +44,8 @@ vi.mock('../api', () => ({
   },
   api: {
     getTree: vi.fn(),
+    listAllNotes: vi.fn().mockResolvedValue([]),
+    listChatNotes: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn(),
     warmupChat: vi.fn().mockResolvedValue(undefined),
     getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -62,6 +64,8 @@ vi.mock('../api', () => ({
     renameChat: vi.fn(),
     sendMessageStream: vi.fn(),
     explainWord: vi.fn(),
+    getHighlightDefinition: vi.fn(),
+    saveHighlightDefinition: vi.fn(),
     listHighlights: vi.fn(),
     createHighlight: vi.fn(),
     updateHighlight: vi.fn(),

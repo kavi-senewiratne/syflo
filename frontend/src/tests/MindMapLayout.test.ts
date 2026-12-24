@@ -299,6 +299,30 @@ describe('MindMap top-down tree', () => {
     expect(edges.find(e => e.target === 'other')?.className).toBeUndefined();
   });
 
+  it('lights up the lines down to the open branch\'s own children, not deeper', () => {
+    // root → a → {b, d}, b → c. Open a: root→a, a→b, a→d light up; b→c stays dark
+    // (user report 2026-11-21: a parent with many branches showed only the way up).
+    const c = mk('c', [], 'b');
+    const b = mk('b', [c], 'a');
+    const d = mk('d', [], 'a');
+    const a = mk('a', [b, d], 'root');
+    const other = mk('other', [], 'root');
+    const { edges } = buildLayout([mk('root', [a, other])], 'a');
+
+    const lit = edges.filter(e => e.className === 'syflo-map-edge-on-path').map(e => e.target);
+    expect(lit.sort()).toEqual(['a', 'b', 'd']);
+    expect(edges.find(e => e.target === 'c')?.className).toBeUndefined();
+    expect(edges.find(e => e.target === 'other')?.className).toBeUndefined();
+    // The lit lines are drawn after the plain ones.
+    expect(edges.slice(-3).map(e => e.target).sort()).toEqual(['a', 'b', 'd']);
+  });
+
+  it('lights up every branch of the root when the root is open', () => {
+    const kids = ['a', 'b', 'c'].map(id => mk(id, [], 'root'));
+    const { edges } = buildLayout([mk('root', kids)], 'root');
+    expect(edges.every(e => e.className === 'syflo-map-edge-on-path')).toBe(true);
+  });
+
   it('draws the lit edge after its plain siblings, or they paint over it', () => {
     // All children of one parent share the same stem and the same stretch of
     // trunk. Painted in tree order, the later siblings cover the lit line —
@@ -355,5 +379,92 @@ describe('findRoot', () => {
 
   it('returns null for an unknown chat id', () => {
     expect(findRoot(chats, 'nope')).toBeNull();
+  });
+});
+
+describe('MindMap chosen card (mockup-learning-map §16 A)', () => {
+  // First click chooses a card: ring and lit path move to it, everything
+  // outside its path, its children and its link partners fades, and only it
+  // carries the door to the chat.
+  const tree = () =>
+    mk('root', [
+      mk('a', [mk('a1', [], 'a'), mk('a2', [], 'a')], 'root'),
+      mk('b', [mk('b1', [], 'b')], 'root'),
+      mk('c', [], 'root'),
+    ]);
+
+  it('moves ring and lit path from the open chat to the chosen card', () => {
+    const { nodes, edges } = buildLayout([tree()], 'c', undefined, { selected: 'a' });
+    expect(nodes.find(n => n.id === 'a')!.data.isActive).toBe(true);
+    expect(nodes.find(n => n.id === 'c')!.data.isActive).toBe(false);
+    const lit = edges.filter(e => e.className === 'syflo-map-edge-on-path').map(e => e.id).sort();
+    expect(lit).toEqual(['a-a1', 'a-a2', 'root-a']);
+  });
+
+  it('keeps the path, the children and the link partners bright and fades the rest', () => {
+    const { nodes, edges } = buildLayout([tree()], 'c', undefined, { selected: 'a', linkPartners: new Set(['b1']) });
+    const dimmed = (id: string) => nodes.find(n => n.id === id)!.data.dimmed;
+    expect(['root', 'a', 'a1', 'a2', 'b1'].map(dimmed)).toEqual([false, false, false, false, false]);
+    expect(['b', 'c'].map(dimmed)).toEqual([true, true]);
+    // An edge fades with the card it leads to.
+    expect(edges.find(e => e.id === 'root-c')!.data!.dimmed).toBe(true);
+    expect(edges.find(e => e.id === 'a-a1')!.data!.dimmed).toBe(false);
+  });
+
+  it('lights the whole subtree under the chosen card, not only its children', () => {
+    // root → a → a1 → a11 → a111; a → a2. Choose a: every card and line under a
+    // stays bright (user, 2026-12-15), b and c fade with their lines.
+    const a111 = mk('a111', [], 'a11');
+    const a11 = mk('a11', [a111], 'a1');
+    const a1 = mk('a1', [a11], 'a');
+    const deep = mk('root', [mk('a', [a1, mk('a2', [], 'a')], 'root'), mk('b', [mk('b1', [], 'b')], 'root')]);
+    const { nodes, edges } = buildLayout([deep], 'root', undefined, { selected: 'a' });
+    const dimmed = (id: string) => nodes.find(n => n.id === id)!.data.dimmed;
+    expect(['root', 'a', 'a1', 'a11', 'a111', 'a2'].map(dimmed)).toEqual([false, false, false, false, false, false]);
+    expect(['b', 'b1'].map(dimmed)).toEqual([true, true]);
+    const lit = edges.filter(e => e.className === 'syflo-map-edge-on-path').map(e => e.id).sort();
+    expect(lit).toEqual(['a-a1', 'a-a2', 'a1-a11', 'a11-a111', 'root-a']);
+    expect(edges.find(e => e.id === 'root-b')!.data!.dimmed).toBe(true);
+    expect(edges.find(e => e.id === 'b-b1')!.className).toBeUndefined();
+    // The open chat (no choice) keeps the old rule: direct children only.
+    const plain = buildLayout([deep], 'a');
+    const litPlain = plain.edges.filter(e => e.className === 'syflo-map-edge-on-path').map(e => e.id).sort();
+    expect(litPlain).toEqual(['a-a1', 'a-a2', 'root-a']);
+  });
+
+  it('puts the door on the chosen card only', () => {
+    const { nodes } = buildLayout([tree()], 'c', undefined, { selected: 'a' });
+    expect(nodes.filter(n => n.data.selected).map(n => n.id)).toEqual(['a']);
+  });
+
+  it('chooses nothing for an id the tree does not hold (stale after a tree switch)', () => {
+    const { nodes } = buildLayout([tree()], 'c', undefined, { selected: 'gone' });
+    expect(nodes.some(n => n.data.dimmed)).toBe(false);
+    expect(nodes.some(n => n.data.selected)).toBe(false);
+    expect(nodes.find(n => n.id === 'c')!.data.isActive).toBe(true);
+  });
+
+  it('lets a running round win over the choice', () => {
+    const { nodes } = buildLayout([tree()], 'c', undefined, { selected: 'a', focus: 'b' });
+    const dimmed = (id: string) => nodes.find(n => n.id === id)!.data.dimmed;
+    expect(dimmed('b')).toBe(false);
+    expect(dimmed('a')).toBe(true);
+  });
+});
+
+describe('MindMap lit path during a review round', () => {
+  // root → a (→ a1), b; the chat open underneath is a1, the round tests b.
+  const tree = () => [mk('root', [mk('a', [mk('a1', [], 'a')], 'root'), mk('b', [], 'root')])];
+  const litIds = (edges: ReturnType<typeof buildLayout>['edges']) =>
+    edges.filter((e) => e.className === 'syflo-map-edge-on-path').map((e) => e.target).sort();
+
+  it('lights the way from the tested card to the root, not the open chat (user, 2026-12-17)', () => {
+    expect(litIds(buildLayout(tree(), 'a1').edges)).toEqual(['a', 'a1']);
+    expect(litIds(buildLayout(tree(), 'a1', undefined, { focus: 'b' }).edges)).toEqual(['b']);
+  });
+
+  it('a chosen card yields to the round, and a focus outside the tree changes nothing', () => {
+    expect(litIds(buildLayout(tree(), 'a1', undefined, { focus: 'b', selected: 'a' }).edges)).toEqual(['b']);
+    expect(litIds(buildLayout(tree(), 'a1', undefined, { focus: 'zzz' }).edges)).toEqual(['a', 'a1']);
   });
 });

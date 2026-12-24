@@ -9,6 +9,11 @@
  *   cd backend  && node server.js
  *   cd frontend && npx vite --port 5173
  *   npx playwright test
+ *
+ * The exceptions are the ollama-autostart specs: they prove that Syflo starts
+ * Ollama (ADR-0014), so they need NO Ollama running and start their own
+ * backend on :3011 against frontend/dist (build it first). They skip
+ * themselves when :11434 answers.
  */
 
 import { defineConfig } from '@playwright/test';

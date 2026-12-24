@@ -92,6 +92,12 @@ function createApp(db, options = {}) {
     // picker until a full chat answer happens to hit it (2026-08-21).
     clearQuotaCooldown: messagesRouter.clearQuotaCooldown,
   }));
+  // The learning map (ADR-0020): coach answers, link proposals and review
+  // judging are side tasks like /btw — same quota memory, same ladder.
+  app.use('/api/coach', require('./routes/coach')(db, {
+    isQuotaCoolingDown: messagesRouter.isQuotaCoolingDown,
+    markQuotaCooldown: messagesRouter.markQuotaCooldown,
+  }));
   app.use('/api/explain', require('./routes/explain')(db, {
     buildSystemAndHistory: messagesRouter.buildSystemAndHistory,
     isQuotaCoolingDown: messagesRouter.isQuotaCoolingDown,
@@ -130,11 +136,22 @@ function createApp(db, options = {}) {
   // Tree-wide highlight overview for the highlights drawer:
   // /api/chats/:id/tree-highlights → mounted on /api.
   app.use('/api', require('./routes/tree-highlights')(db));
+  // Notes on highlights and free /note notes, plus the all-notes page:
+  // /api/notes, /api/notes/highlight/:kind/:id, /api/chats/:id/notes.
+  app.use('/api', require('./routes/notes')(db));
+  // Bookmarks (ADR-0022): where the learner stopped, one per tree.
+  app.use('/api', require('./routes/bookmarks')(db));
+  // The remembered definition of a highlighted passage (ADR-0017):
+  // /api/definitions/highlight/:kind/:id.
+  app.use('/api', require('./routes/definitions')(db));
   app.use('/api/settings', require('./routes/settings')(db, {
     // Provider switches release waiting local questions whose provider is
     // now cloud (mockup-model-flow §07).
     onLLMSettingsChanged: () => messagesRouter.reevaluateQueue(),
     ollamaFetch: options.ollamaFetch,
+    // options.ollamaDaemon: { ensure } — the daemon Syflo starts itself when
+    // the provider switches to a local model (ADR-0014). Absent in tests.
+    ollamaDaemon: options.ollamaDaemon,
   }));
   // options.transcribe: { manager } — injectable for tests (fake whisper).
   app.use('/api/transcribe', require('./routes/transcribe')(options.transcribe));
@@ -194,13 +211,70 @@ if (require.main === module) {
     console.log(`Removed ${swept} abandoned empty chat${swept === 1 ? '' : 's'}`);
   }
 
-  const app = createApp(db);
+  // Ollama is started by Syflo when — and only when — a local model is the
+  // chosen provider (ADR-0014): a cloud-only user never pays for a daemon
+  // they do not use. Found running → left alone; started here → stopped with
+  // the backend. The daemon's chatter goes to ollama.log beside the database,
+  // one session per file.
+  const { createOllamaDaemon, findOllamaBinary } = require('./ollama-daemon');
+  const { getSetting } = require('./llm');
+  const os = require('os');
+  const { spawn, spawnSync } = require('child_process');
+  const ollamaDaemon = createOllamaDaemon({
+    fetch: (...args) => fetch(...args),
+    spawn,
+    spawnSync,
+    findBinary: () => findOllamaBinary({ homedir: os.homedir(), exists: fs.existsSync }),
+    env: process.env,
+    log: (line) => console.log(`[ollama] ${line}`),
+    logFd: fs.openSync(path.join(DATA_DIR, 'ollama.log'), 'w'),
+    waitMs: 10000,
+  });
+  // `node --watch` restarts this process on every save, and each restart
+  // would otherwise stop the daemon and reload the model; the next start
+  // finds it running and leaves it. SYFLO_KEEP_OLLAMA=1 is the supported
+  // switch; WATCH_REPORT_DEPENDENCIES is the marker Node itself puts into a
+  // watch-mode child (seen on Node 22, undocumented) so plain `npm run dev`
+  // behaves without anyone remembering the variable.
+  const keepOllama = process.env.SYFLO_KEEP_OLLAMA === '1' || process.env.WATCH_REPORT_DEPENDENCIES !== undefined;
+  const stopDaemon = () => {
+    if (!keepOllama) ollamaDaemon.stop();
+  };
+  const stopDaemonAndExit = () => {
+    stopDaemon();
+    process.exit(0);
+  };
+  // The launcher (bin/syflo.js, electron/main.js) ends the backend with a
+  // signal; Node would exit without running 'exit' handlers for it, and an
+  // orphaned daemon would hold the port and the GPU memory.
+  process.on('SIGINT', stopDaemonAndExit);
+  process.on('SIGTERM', stopDaemonAndExit);
+  process.on('exit', stopDaemon);
+  // SYFLO_EXIT_ON_STDIN_END=1: the launcher holds a pipe to this stdin and
+  // closes it to ask for a shutdown — the one request that arrives on every
+  // platform (a kill on Windows runs no handler at all) and also when the
+  // launcher itself dies without a goodbye. Opt-in, because a stdin that is
+  // /dev/null ends at once.
+  if (process.env.SYFLO_EXIT_ON_STDIN_END === '1') {
+    process.stdin.on('end', stopDaemonAndExit);
+    process.stdin.on('error', stopDaemonAndExit);
+    process.stdin.resume();
+  }
+
+  const app = createApp(db, { ollamaDaemon });
   const PORT = process.env.PORT || 3001;
   // Loopback only: Syflo is a single-user local app — other devices on the
   // network must not reach chats, uploads, or stored keys.
-  app.listen(PORT, '127.0.0.1', () => {
-    console.log(`Syflo backend running on http://localhost:${PORT}`);
-  });
+  const listen = () =>
+    app.listen(PORT, '127.0.0.1', () => {
+      console.log(`Syflo backend running on http://localhost:${PORT}`);
+    });
+  // With a local model chosen the port opens only once Ollama answers (or
+  // has given up): the launcher waits for this port before it shows the
+  // window, so the first question never races a daemon that is still
+  // binding. ensure() never rejects; the second `listen` is belt and braces.
+  if (getSetting(db, 'llm_provider') === 'ollama') ollamaDaemon.ensure().then(listen, listen);
+  else listen();
 }
 
 module.exports = { createApp };

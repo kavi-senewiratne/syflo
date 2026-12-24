@@ -114,14 +114,23 @@ module.exports = (db, { buildSystemAndHistory, isQuotaCoolingDown, markQuotaCool
           const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
           if (chat) {
             try {
-              const built = await buildSystemAndHistory(chat, { dropLastMessage: false });
+              // Without the tail reminder of the custom instructions: it would
+              // sit right before the define question and win (bug 2026-11-20,
+              // "🇩🇪 Dein Deutsch" block inside a definition). The front copy
+              // stays for the byte-identical prefix; the opt-out below covers it.
+              const built = await buildSystemAndHistory(chat, {
+                dropLastMessage: false,
+                customInstructionsReminder: false,
+              });
               const contextMessages = [
                 ...built.messages,
                 {
                   role: 'user',
                   content:
                     'For this one message, act as a concise dictionary and ignore the ' +
-                    'conversation formatting rules. ' + define + '. ' + STYLE_RULES + languageRule,
+                    'conversation formatting rules AND the user\'s custom instructions from ' +
+                    'Settings (they govern conversation answers, not this definition). ' +
+                    define + '. ' + STYLE_RULES + languageRule,
                 },
               ];
               let completion;

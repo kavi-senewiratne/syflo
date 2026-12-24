@@ -7,10 +7,11 @@
  * inline rename, and the parent_word badge that was removed for a cleaner sidebar.
  */
 
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { ChatTree } from '../components/Sidebar/ChatTree';
 import type { Chat } from '../types';
+import { OVERFLOW_TIP_DELAY_MS } from '../overflowTip';
 
 const flatChats: Chat[] = [
   { id: '1', title: 'Alpha', parent_id: null, parent_word: null, created_at: '', children: [] },
@@ -38,6 +39,19 @@ const baseProps = {
   onRenameSubmit: vi.fn(),
   onRenameCancel: vi.fn(),
 };
+
+/** Hovers a row and waits out the bubble's dwell (overflowTip.ts). */
+function hover(el: HTMLElement) {
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(el);
+    act(() => {
+      vi.advanceTimersByTime(OVERFLOW_TIP_DELAY_MS);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe('ChatTree – rendering', () => {
   it('renders all root-level chat titles', () => {
@@ -71,15 +85,19 @@ describe('ChatTree – rendering', () => {
     const label = row.querySelector('[data-overflow-label]') as HTMLElement;
 
     // jsdom measures 0/0 — not cut: hovering must arm nothing.
-    fireEvent.mouseEnter(row);
+    hover(row);
     expect(row.getAttribute('data-tip')).toBeNull();
 
     // A label wider than its box IS cut: hovering arms the wrapped bubble.
     Object.defineProperty(label, 'scrollWidth', { value: 300, configurable: true });
     Object.defineProperty(label, 'clientWidth', { value: 180, configurable: true });
-    fireEvent.mouseEnter(row);
+    hover(row);
     expect(row.getAttribute('data-tip')).toBe('Alpha');
     expect(row.hasAttribute('data-tip-wrap')).toBe(true);
+    // The bubble lives inside the row's own stacking context (z-[1]); the
+    // child rows below share that z and painted over it (user report
+    // 2026-11-20). The hovered row must rise above its siblings.
+    expect(row.className).toContain('hover:z-10');
   });
 
   it('highlights the active chat', () => {

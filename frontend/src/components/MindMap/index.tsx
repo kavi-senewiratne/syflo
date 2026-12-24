@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow,
   Background,
@@ -6,6 +6,7 @@ import {
   BaseEdge,
   EdgeLabelRenderer,
   Handle,
+  NodeToolbar,
   Position,
   ViewportPortal,
   getSmoothStepPath,
@@ -17,14 +18,20 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { MessageSquare, Home } from 'lucide-react';
+import { ArrowRight, Check, Clock, MessageSquare, Home } from 'lucide-react';
 import { InlineMarkdown } from '../ChatArea/InlineMarkdown';
 import { MathText, plainMathText } from '../MathText';
 import { useStrings } from '../../strings';
 import { useLabels } from '../../hooks/useLabels';
-import { KindFilterBar } from './KindFilterBar';
+import { api } from '../../api';
+import { MapHeader } from './MapHeader';
+import { CoachColumn } from './CoachColumn';
+import { LinkEdge, type LinkEdgeData } from './LinkEdge';
+import { ReviewCard } from './ReviewCard';
+import {
+  confirmedLinks, countQuestions, depthMap, dueMarker, isTreePair, linkSide, parentMap, roundOrder, assignLanes } from './learning';
 import { HIGHLIGHT_COLORS } from '../../types';
-import type { Chat, HighlightColor } from '../../types';
+import type { Chat, CoachKind, CoachState, HighlightColor, LinkProposal, ReviewRow } from '../../types';
 
 function TreeEdge({
   id, sourceX, sourceY, targetX, targetY, markerEnd, style, label, labelStyle, data,
@@ -119,7 +126,7 @@ function TreeEdge({
   );
 }
 
-const edgeTypes = { tree: TreeEdge };
+const edgeTypes = { tree: TreeEdge, link: LinkEdge };
 
 // How many lines of the marked passage an edge label shows before clipping.
 // One since the tree runs top-down (design/mockup-mindmap-fan.html): the label
@@ -146,10 +153,17 @@ interface ChatNodeData {
   answerCount?: number;
   highlightColor?: HighlightColor | null;
   outcome?: string | null;
-  // Faded because the kind filter above the map excludes this branch.
+  // Faded because the kind filter above the map excludes this branch — or
+  // because a review round is on and this is not the branch being tested.
   dimmed?: boolean;
+  // Review marker (ADR-0020 F): due today, or in n days. Null = never
+  // reviewed, and the footer shows nothing.
+  due?: { kind: 'today' } | { kind: 'in'; days: number } | null;
   isRoot: boolean;
   isActive: boolean;
+  // Chosen by a first click (mockup-learning-map §16 A): the card wears the
+  // door to its chat, and a second click (or Enter) walks through it.
+  selected?: boolean;
 }
 
 /**
@@ -193,7 +207,8 @@ const TITLE_CLAMP_LINES = 3;
 function ChatNodeView({ id, data }: NodeProps) {
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
   const S = useStrings().mindMap;
-  const { title, parentWord, preview, messageCount, answerCount, highlightColor, outcome, dimmed, isRoot, isActive } =
+  const L = useStrings().learningMap;
+  const { title, parentWord, preview, messageCount, answerCount, highlightColor, outcome, dimmed, due, isRoot, isActive, selected } =
     data as unknown as ChatNodeData;
   const [hovered, setHovered] = useState(false);
   // Second line of the node: the finding, a placeholder, or nothing.
@@ -319,11 +334,50 @@ function ChatNodeView({ id, data }: NodeProps) {
         </div>
       )}
 
-      {/* Footer: Anzahl Nachrichten */}
-      {typeof messageCount === 'number' && messageCount > 0 && (
-        <div className="mt-2 flex items-center gap-1 text-[10px] opacity-70">
-          <MessageSquare size={10} />
-          <span>{messageCount}</span>
+      {/* Footer: Anzahl Nachrichten — und auf der gewählten Karte die Tür
+          zum Chat (mockup-learning-map §16 A). */}
+      {((typeof messageCount === 'number' && messageCount > 0) || selected) && (
+        <div
+          className="mt-2 flex items-center gap-1 text-[10px] opacity-70"
+          // The chosen card's footer at full strength: the door must not look
+          // faded, and a child can never be brighter than its parent.
+          style={selected ? { opacity: 1 } : undefined}
+        >
+          {typeof messageCount === 'number' && messageCount > 0 && (
+            <>
+              <MessageSquare size={10} />
+              <span>{messageCount}</span>
+            </>
+          )}
+          <span className="ml-auto inline-flex items-center gap-1.5">
+            {/* Review marker: the clock is the countdown icon (TASTE §5), a
+                check the branch answered last time and waits for its next day. */}
+            {due && (
+              <span
+                className="inline-flex items-center gap-0.5"
+                style={due.kind === 'today' ? undefined : { opacity: 0.7 }}
+                data-testid="mindmap-node-due"
+              >
+                {due.kind === 'today' ? <Clock size={10} /> : <Check size={10} />}
+                <span>{due.kind === 'today' ? L.dueToday : L.dueIn(due.days)}</span>
+              </span>
+            )}
+            {/* The door: the second step the first click revealed. Its click
+                bubbles to the node, which is selected, so the map opens the
+                chat — one path for mouse, door and Enter. */}
+            {selected && (
+              <button
+                type="button"
+                className="syflo-map-door"
+                data-tip={L.toChat}
+                data-tip-below=""
+                aria-label={L.toChat}
+                data-testid="mindmap-node-door"
+              >
+                <ArrowRight size={11} />
+              </button>
+            )}
+          </span>
         </div>
       )}
     </div>
@@ -377,6 +431,22 @@ interface Props {
   chats: Chat[];
   activeChatId?: string | null;
   onSelect: (id: string) => void;
+  // First click chooses a card (mockup-learning-map §16 A, 2026-12-14): its
+  // path, children and links light up, the rest dims, the card shows its
+  // door. Only a click on the CHOSEN card (or its door, or Enter) calls
+  // onSelect. The owner keeps the id so Escape and the keyboard ring see it.
+  selectedId?: string | null;
+  onSelectedChange?: (id: string | null) => void;
+  // Learning map (ADR-0020): a coach card or a link pill opens a chat — at a
+  // message, or with a side question already in the composer.
+  onOpenChat?: (chatId: string, opts?: { messageId?: string | null; composerText?: string }) => void;
+  // Bookmark card "Test knowledge" (ADR-0022 §09): the map opens WITH its
+  // review round running. A new tick starts the round as soon as the
+  // candidates are in.
+  autoRoundTick?: number;
+  // The branches that round walks (the last session's, from the bookmark
+  // overview); without them the coach's own candidates.
+  autoRoundIds?: string[];
 }
 
 // Top-down tree (user decision 2026-08-04, design/mockup-mindmap-fan.html
@@ -433,7 +503,49 @@ export interface RowBand {
  * whose TARGET is in this set lies on the path and lights up — the same rule
  * the sidebar tree follows (design/mockup-tree-path-highlight.html): color the
  * connectors, never the rows.
+ *
+ * Since 2026-11-21 the open branch's own children join the set: a parent with
+ * many branches showed only the way UP, so its children's lines sat in the dim
+ * mass of the tree and were hard to tell from a cousin's (user report).
+ * Direct children only — lighting a whole subtree would turn the root's view
+ * into every line at once.
  */
+export function litEdgeTargets(chats: Chat[], chatId: string | null | undefined): Set<string> {
+  const lit = pathToRoot(chats, chatId);
+  if (!chatId) return lit;
+  const find = (list: Chat[]): Chat | undefined => {
+    for (const chat of list) {
+      if (chat.id === chatId) return chat;
+      const hit = find(chat.children || []);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  (find(chats)?.children || []).forEach(child => lit.add(child.id));
+  return lit;
+}
+
+/**
+ * The path to the root plus the WHOLE subtree under `chatId`. This is what a
+ * chosen card (§16 A) lights: the user clicked it to see where it leads, and
+ * a grandchild in the dim mass next to a bright child looked cut off (user,
+ * 2026-12-15: "alle Kinder, Äste und Blasen"). The open chat keeps
+ * `litEdgeTargets` — the root is open most of the time, and its subtree is
+ * the whole tree.
+ */
+export function litSubtree(chats: Chat[], chatId: string | null | undefined): Set<string> {
+  const lit = pathToRoot(chats, chatId);
+  if (!chatId) return lit;
+  const descend = (chat: Chat) =>
+    (chat.children || []).forEach(child => {
+      lit.add(child.id);
+      descend(child);
+    });
+  const found = findChatInTree(chats, chatId);
+  if (found) descend(found);
+  return lit;
+}
+
 export function pathToRoot(chats: Chat[], chatId: string | null | undefined): Set<string> {
   const onPath = new Set<string>();
   if (!chatId) return onPath;
@@ -512,10 +624,33 @@ export function buildLayout(
   // the tree would break into floating islands
   // (design/mockup-mindmap-lens-final.html §01).
   selectedKinds?: Set<HighlightColor>,
+  // Learning map (ADR-0020): `focus` is the branch a review round is testing
+  // (everything else fades), `reviews` the schedule that puts the due marker
+  // on a card.
+  // `selected` is the card a first click chose (§16 A): it takes the ring and
+  // the lit path from the open chat; everything outside its path to the root,
+  // its children and its `linkPartners` fades. An id the tree does not hold
+  // (stale after a tree switch) chooses nothing.
+  extras?: {
+    focus?: string | null;
+    reviews?: ReviewRow[];
+    now?: Date;
+    selected?: string | null;
+    linkPartners?: Set<string>;
+  },
 ): { nodes: Node[]; edges: Edge[]; rows: RowBand[] } {
   const filtering = Boolean(selectedKinds && selectedKinds.size > 0);
+  const focus = extras?.focus ?? null;
+  const selected = extras?.selected && findChatInTree(chats, extras.selected) ? extras.selected : null;
+  const highlightId = selected ?? activeChatId;
+  const kept = selected ? litSubtree(chats, selected) : null;
+  if (kept) extras?.linkPartners?.forEach((id) => kept.add(id));
   const isDimmed = (chat: Chat, isRoot: boolean) =>
-    filtering && !isRoot && !(chat.highlight_color && selectedKinds!.has(chat.highlight_color));
+    focus
+      ? chat.id !== focus
+      : kept
+        ? !kept.has(chat.id)
+        : filtering && !isRoot && !(chat.highlight_color && selectedKinds!.has(chat.highlight_color));
   const nodes: Node[] = [];
   const edges: Edge[] = [];
   const posMap: Record<string, { x: number; y: number }> = {};
@@ -591,14 +726,23 @@ export function buildLayout(
   };
   roots.forEach(root => place(root, 0));
 
-  // The stripes behind the tree, and the path that lights up.
+  // The stripes behind the tree, and the lines that light up: the path to the
+  // root plus the open branch's own children — or, for a chosen card, its
+  // whole subtree.
   const rows: RowBand[] = rowTop.map((top, depth) => ({
     depth,
     top,
     height: rowBand[depth],
     count: rowCount[depth],
   }));
-  const onPath = pathToRoot(roots, activeChatId);
+  // During a review round the lit lines belong to the card being tested, not
+  // to the chat still open underneath (user, 2026-12-17: "diese Blase ist
+  // gewählt, aber die Kante ist nicht blau. Eine andere Kante ist blau"):
+  // its way up to the root, nothing below — everything else is dimmed.
+  const focusInTree = focus && findChatInTree(roots, focus) ? focus : null;
+  const onPath = focusInTree
+    ? pathToRoot(roots, focusInTree)
+    : selected ? litSubtree(roots, selected) : litEdgeTargets(roots, highlightId);
 
   // Build nodes & edges
   const addNodes = (chat: Chat, depth: number) => {
@@ -607,7 +751,7 @@ export function buildLayout(
     // Render kennt. Sonst rechnet React Flow mit width/height = 0, die Handles
     // sitzen in der Ecke und der Kantenpfad springt beim ersten Messen.
     const { w: width, h: estimatedHeight } = sizeMap[chat.id];
-    const isActive = chat.id === activeChatId;
+    const isActive = chat.id === highlightId;
     nodes.push({
       id: chat.id,
       type: 'chat',
@@ -634,8 +778,10 @@ export function buildLayout(
         highlightColor: chat.highlight_color ?? null,
         outcome: chat.outcome ?? null,
         dimmed: isDimmed(chat, isRoot),
+        due: isRoot || !extras?.reviews ? null : dueMarker(extras.reviews, chat.id, extras.now),
         isRoot,
         isActive,
+        selected: chat.id === selected,
       },
     });
 
@@ -664,7 +810,8 @@ export function buildLayout(
           labelWidth: NODE_WIDTH,
         },
         // Lines only, no cards: the whole way from the root to the open branch
-        // lights up in the theme's accent. Styling lives in index.css so each
+        // lights up in the theme's accent, and so do the lines down to the open
+        // branch's children (2026-11-21). Styling lives in index.css so each
         // theme keeps its own line weight (user decision 2026-08-06,
         // design/mockup-mindmap-rows-path.html §02 variant B).
         className: onPath.has(chat.id) ? 'syflo-map-edge-on-path' : undefined,
@@ -732,7 +879,17 @@ function loadSavedKinds(rootId: string | undefined): Set<HighlightColor> {
   }
 }
 
-export function MindMap({ chats, activeChatId, onSelect }: Props) {
+// The cross-link layer is a per-tree switch like the kind filter.
+function linksKey(rootId: string) {
+  return `syflo.mindmap-links.${rootId}`;
+}
+
+const EMPTY_COACH: CoachState = { messages: [], links: [], reviews: [], due: [], candidates: [] };
+
+/** Round stands per tree root, kept across the map's unmount (see `round`). */
+const roundByTree = new Map<string, { ids: string[]; at: number }>();
+
+export function MindMap({ chats, activeChatId, onSelect, selectedId = null, onSelectedChange, onOpenChat, autoRoundTick = 0, autoRoundIds }: Props) {
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
   const S = useStrings().mindMap;
   const { labels } = useLabels();
@@ -768,22 +925,234 @@ export function MindMap({ chats, activeChatId, onSelect }: Props) {
   };
 
   const counts = useMemo(() => countKinds(activeTree), [activeTree]);
+  const L = useStrings().learningMap;
+
+  // ── Learning map state (ADR-0020) ──────────────────────────────────────
+  const [coach, setCoach] = useState<CoachState>(EMPTY_COACH);
+  const [coachOpen, setCoachOpen] = useState(false);
+  const [coachBusy, setCoachBusy] = useState(false);
+  const [coachError, setCoachError] = useState<string | null>(null);
+  const [linksOn, setLinksOn] = useState(false);
+  const [proposals, setProposals] = useState<LinkProposal[]>([]);
+  const [proposing, setProposing] = useState(false);
+  const [noProposals, setNoProposals] = useState(false);
+  // A running review round: the branches it walks and where it stands. The
+  // map unmounts when a chat opens (a coach card, the review card's quote),
+  // so the stand is remembered per tree and the round goes on where it was
+  // when the map comes back (user, 2026-12-17: "als ich zurückkam, musste
+  // ich Wissen-Test von Anfang an anfangen"). "End round" and the last card
+  // forget it.
+  const [round, setRoundState] = useState<{ ids: string[]; at: number } | null>(() => (rootId && roundByTree.get(rootId)) || null);
+  const setRound = (next: { ids: string[]; at: number } | null) => {
+    setRoundState(next);
+    if (!rootId) return;
+    if (next) roundByTree.set(rootId, next); else roundByTree.delete(rootId);
+  };
+
+  const reloadCoach = useCallback(async () => {
+    if (!rootId) return;
+    try {
+      setCoach(await api.getCoach(rootId));
+    } catch {
+      // Backend unreachable — the map still draws, the learning layer stays empty.
+    }
+  }, [rootId]);
+
+  // Another tree: its own coach, links, schedule and switch. Proposals and a
+  // running round belong to the tree they were made on and go with it.
+  useEffect(() => {
+    setCoach(EMPTY_COACH);
+    setProposals([]);
+    setRoundState((rootId && roundByTree.get(rootId)) || null);
+    setCoachError(null);
+    try {
+      setLinksOn(localStorage.getItem(rootId ? linksKey(rootId) : '') === '1');
+    } catch {
+      setLinksOn(false);
+    }
+    void reloadCoach();
+  }, [rootId, reloadCoach]);
+
+  const toggleLinks = () => {
+    const next = !linksOn;
+    setLinksOn(next);
+    if (!rootId) return;
+    try {
+      localStorage.setItem(linksKey(rootId), next ? '1' : '0');
+    } catch {
+      // Storage blocked — the layer still toggles, it just does not survive a reload.
+    }
+  };
+
+  const titleOf = (id: string) => plainMathText(findChatInTree(activeTree, id)?.title ?? '');
+
+  const propose = async () => {
+    if (!rootId || proposing) return;
+    setProposing(true);
+    try {
+      const parent = parentMap(activeTree);
+      const fresh = (await api.proposeLinks(rootId)).filter((p) => !isTreePair(parent, p.aChatId, p.bChatId));
+      setProposals(fresh);
+      if (!linksOn) toggleLinks();
+      if (fresh.length === 0) {
+        // Receipt in the pill itself (TASTE §2), gone after the flash beat x5.
+        setNoProposals(true);
+        window.setTimeout(() => setNoProposals(false), 2250);
+      }
+    } catch (err) {
+      setCoachError((err as Error).message);
+    } finally {
+      setProposing(false);
+    }
+  };
+
+  const decideProposal = async (p: LinkProposal, state: 'confirmed' | 'rejected') => {
+    if (!rootId) return;
+    setProposals((list) => list.filter((x) => x !== p));
+    try {
+      const row = await api.saveLink(rootId, { aChatId: p.aChatId, bChatId: p.bChatId, label: p.label, state });
+      if (state === 'confirmed') setCoach((c) => ({ ...c, links: [...c.links, row] }));
+    } catch (err) {
+      setCoachError((err as Error).message);
+    }
+  };
+
+  const removeLink = async (id: string) => {
+    setCoach((c) => ({ ...c, links: c.links.filter((l) => l.id !== id) }));
+    try {
+      await api.deleteLink(id);
+    } catch (err) {
+      setCoachError((err as Error).message);
+    }
+  };
+
+  const askCoach = async (kind: CoachKind, question?: string) => {
+    if (!rootId || coachBusy) return;
+    setCoachBusy(true);
+    setCoachError(null);
+    try {
+      const { user, assistant } = await api.askCoach(rootId, kind, question);
+      setCoach((c) => ({ ...c, messages: [...c.messages, user, assistant] }));
+    } catch (err) {
+      setCoachError((err as Error).message);
+    } finally {
+      setCoachBusy(false);
+    }
+  };
+
+  // The round walks the server's candidates in tree order and never starts
+  // by itself (user decision 2026-12-04): only this click, or the coach's
+  // "test now" pill, opens it.
+  const startRound = () => {
+    const ids = roundOrder(activeTree, coach.candidates);
+    if (ids.length === 0) return;
+    setRound({ ids, at: 0 });
+  };
+  const endRound = () => {
+    setRound(null);
+    void reloadCoach();
+  };
+  const nextInRound = () => {
+    if (!round) return;
+    setRound(round.at + 1 >= round.ids.length ? null : { ...round, at: round.at + 1 });
+    void reloadCoach();
+  };
+  // By hand (mockup-round-nav.html C): back to the card before, or on
+  // without an answer; skipping the last card ends the round like "Next".
+  const backInRound = () => { if (round && round.at > 0) setRound({ ...round, at: round.at - 1 }); };
+  const skipInRound = () => {
+    if (!round) return;
+    setRound(round.at + 1 >= round.ids.length ? null : { ...round, at: round.at + 1 });
+  };
+  const roundChatId = round ? round.ids[round.at] : null;
+  // The bookmark card's round (ADR-0022): start once the candidates of THIS
+  // tree arrived; a tick with nothing to test is simply dropped.
+  const handledRoundTickRef = useRef(0);
+  useEffect(() => {
+    if (autoRoundTick <= handledRoundTickRef.current) return;
+    if (coach === EMPTY_COACH) return;
+    handledRoundTickRef.current = autoRoundTick;
+    const ids = roundOrder(activeTree, autoRoundIds && autoRoundIds.length ? autoRoundIds : coach.candidates);
+    if (ids.length) setRound({ ids, at: 0 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRoundTick, coach]);
+
+  const openChat = (chatId: string, opts?: { messageId?: string | null; composerText?: string }) => {
+    if (onOpenChat) onOpenChat(chatId, opts);
+    else onSelect(chatId);
+  };
+
+  // The chosen card's link partners stay bright with it (§16 A).
+  const linkPartners = useMemo(() => {
+    const partners = new Set<string>();
+    if (!selectedId) return partners;
+    confirmedLinks(coach.links).forEach((l) => {
+      if (l.a_chat_id === selectedId) partners.add(l.b_chat_id);
+      if (l.b_chat_id === selectedId) partners.add(l.a_chat_id);
+    });
+    return partners;
+  }, [selectedId, coach.links]);
+  const layoutExtras = useMemo(
+    () => ({ focus: roundChatId, reviews: coach.reviews, selected: selectedId, linkPartners }),
+    [roundChatId, coach.reviews, selectedId, linkPartners]
+  );
 
   const { nodes: initialNodes, edges: initialEdges, rows: initialRows } = useMemo(
-    () => buildLayout(activeTree, activeChatId, selectedKinds),
-    [activeTree, activeChatId, selectedKinds]
+    () => buildLayout(activeTree, activeChatId, selectedKinds, layoutExtras),
+    [activeTree, activeChatId, selectedKinds, layoutExtras]
   );
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
   const [rows, setRows] = useState<RowBand[]>(initialRows);
 
+  // Cross links as edges of their own type, on top of the tree's edges.
+  // Confirmed ones are solid, proposals dashed; during a round they fade
+  // with the cards they join. A chosen card (§16 A) shows its own links
+  // even with the layer off, and with it on, the links of other cards fade.
+  const linkEdges = useMemo((): Edge[] => {
+    if (!linksOn && !selectedId) return [];
+    const depth = depthMap(activeTree);
+    const known = (id: string) => id in depth;
+    const touches = (a: string, b: string) => selectedId !== null && (a === selectedId || b === selectedId);
+    const dimmed = roundChatId !== null;
+    const edge = (id: string, a: string, b: string, data: LinkEdgeData): Edge => ({
+      id, source: a, target: b, type: 'link', data, zIndex: 2, selectable: false, focusable: false,
+    });
+    const all: { a: string; b: string; id: string; data: LinkEdgeData }[] = [
+      ...confirmedLinks(coach.links)
+        .filter((l) => known(l.a_chat_id) && known(l.b_chat_id))
+        .filter((l) => linksOn || touches(l.a_chat_id, l.b_chat_id))
+        .map((l) => ({ id: `link-${l.id}`, a: l.a_chat_id, b: l.b_chat_id, data: {
+          side: linkSide(depth, l.a_chat_id, l.b_chat_id),
+          label: l.label,
+          state: 'confirmed' as const,
+          dimmed: dimmed || (selectedId !== null && !touches(l.a_chat_id, l.b_chat_id)),
+          onRemove: () => removeLink(l.id),
+          onAsk: () => openChat(l.a_chat_id, { composerText: L.linkQuestion(titleOf(l.a_chat_id), titleOf(l.b_chat_id)) }),
+        } })),
+      ...(linksOn ? proposals : [])
+        .filter((p) => known(p.aChatId) && known(p.bChatId))
+        .map((p, i) => ({ id: `proposal-${i}`, a: p.aChatId, b: p.bChatId, data: {
+          side: linkSide(depth, p.aChatId, p.bChatId),
+          label: p.label,
+          state: 'proposed' as const,
+          dimmed: dimmed || (selectedId !== null && !touches(p.aChatId, p.bChatId)),
+          onConfirm: () => decideProposal(p, 'confirmed'),
+          onReject: () => decideProposal(p, 'rejected'),
+        } })),
+    ];
+    const lanes = assignLanes(all.map((l) => ({ side: l.data.side })));
+    return all.map((l, i) => edge(l.id, l.a, l.b, { ...l.data, lane: lanes[i].lane }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linksOn, activeTree, coach.links, proposals, roundChatId, selectedId, L]);
+
   useEffect(() => {
-    const { nodes: n, edges: e, rows: r } = buildLayout(activeTree, activeChatId, selectedKinds);
+    const { nodes: n, edges: e, rows: r } = buildLayout(activeTree, activeChatId, selectedKinds, layoutExtras);
     setNodes(n);
-    setEdges(e);
+    setEdges([...e, ...linkEdges]);
     setRows(r);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTree, activeChatId, selectedKinds]);
+  }, [activeTree, activeChatId, selectedKinds, layoutExtras, linkEdges]);
 
   if (chats.length === 0) {
     return (
@@ -793,50 +1162,110 @@ export function MindMap({ chats, activeChatId, onSelect }: Props) {
     );
   }
 
-  const shown = nodes.filter(n => !n.data.dimmed).length - 1; // minus the root
+  const questionCount = countQuestions(activeTree);
+  const branchCount = counts.total;
 
   return (
     // syflo-mindmap-pane: Canvas-Fläche, Punktraster, Kanten und Knoten
     // werden in index.css pro Theme eingefärbt (mockup-mindmap-themes.html).
     <div className="w-full h-full flex flex-col syflo-mindmap-pane">
-      <KindFilterBar
+      <MapHeader
         labels={labels}
         counts={counts}
         selected={selectedKinds}
-        onToggle={toggleKind}
-        onClear={() => persistKinds(new Set())}
-        shown={Math.max(0, shown)}
+        onToggleKind={toggleKind}
+        onClearKinds={() => persistKinds(new Set())}
+        linksOn={linksOn}
+        linksFixed={confirmedLinks(coach.links).length}
+        linksFresh={proposals.length}
+        onToggleLinks={toggleLinks}
+        onPropose={propose}
+        proposing={proposing}
+        noProposals={noProposals}
+        dueCount={coach.due.length}
+        round={round ? { at: round.at + 1, total: round.ids.length } : null}
+        canTest={coach.candidates.length > 0}
+        onStartRound={startRound}
+        onEndRound={endRound}
+        coachOpen={coachOpen}
+        onToggleCoach={() => setCoachOpen((o) => !o)}
       />
-      <div className="flex-1 min-h-0">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        onNodeClick={(_, node) => onSelect(node.id)}
-        // Karten stehen fest (Nutzerentscheidung 2026-08-06). Der Baum ist die
-        // einzige Quelle der Positionen — nur so bleibt jede Karte in dem
-        // Streifen, der ihrer Tiefe gehört. Verschieben bleibt möglich, indem
-        // man die Fläche zieht; nur die Karte selbst hängt nicht mehr am Zeiger.
-        nodesDraggable={false}
-        fitView
-        fitViewOptions={{ padding: 0.3 }}
-        // React Flow's default floor is 0.5, and fitView never goes below it —
-        // with the PDF open the map panel is ~320 px high, so a tree that is
-        // 1000 px tall was cut off at the top and the root sat outside the
-        // view (found in the running app 2026-08-04).
-        minZoom={0.12}
-      >
-        {/* Ebenen-Streifen: jede zweite Tiefe getönt, hinter Kanten und Karten
-            (design/mockup-mindmap-rows-path.html §01, Variante A). */}
-        <RowBands rows={rows} />
-        {/* Punktfarbe als CSS-Variable, damit sie dem Theme folgt (SVG-fill akzeptiert var()) */}
-        <Background color="var(--syflo-map-dots)" gap={20} />
-        <Controls />
-      </ReactFlow>
+      <div className="flex flex-1 min-h-0">
+        <div className="flex-1 min-w-0">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            // First click chooses, second click (same card, or its door)
+            // opens the chat (§16 A). Without an owner for the choice the
+            // old one-click way stays.
+            onNodeClick={(_, node) => {
+              if (!onSelectedChange || node.id === selectedId) onSelect(node.id);
+              else onSelectedChange(node.id);
+            }}
+            // A click on the canvas lets go of the choice, like Escape.
+            onPaneClick={() => onSelectedChange?.(null)}
+            // Karten stehen fest (Nutzerentscheidung 2026-08-06). Der Baum ist die
+            // einzige Quelle der Positionen — nur so bleibt jede Karte in dem
+            // Streifen, der ihrer Tiefe gehört. Verschieben bleibt möglich, indem
+            // man die Fläche zieht; nur die Karte selbst hängt nicht mehr am Zeiger.
+            nodesDraggable={false}
+            fitView
+            fitViewOptions={{ padding: 0.3 }}
+            // React Flow's default floor is 0.5, and fitView never goes below it —
+            // with the PDF open the map panel is ~320 px high, so a tree that is
+            // 1000 px tall was cut off at the top and the root sat outside the
+            // view (found in the running app 2026-08-04).
+            minZoom={0.12}
+          >
+            {/* Ebenen-Streifen: jede zweite Tiefe getönt, hinter Kanten und Karten
+                (design/mockup-mindmap-rows-path.html §01, Variante A). */}
+            <RowBands rows={rows} />
+            {/* Punktfarbe als CSS-Variable, damit sie dem Theme folgt (SVG-fill akzeptiert var()) */}
+            <Background color="var(--syflo-map-dots)" gap={20} />
+            <Controls />
+            {/* The review card hangs under the branch being tested and pans
+                with it, unscaled (mockup §06). */}
+            {roundChatId && (
+              <NodeToolbar nodeId={roundChatId} position={Position.Bottom} align="start" offset={12} isVisible>
+                <ReviewCard
+                  key={roundChatId}
+                  chatId={roundChatId}
+                  onNext={nextInRound}
+                  onJump={(id, messageId) => openChat(id, { messageId })}
+                  onBack={round && round.at > 0 ? backInRound : undefined}
+                  onSkip={skipInRound}
+                />
+              </NodeToolbar>
+            )}
+          </ReactFlow>
+        </div>
+        {coachOpen && (
+          <CoachColumn
+            messages={coach.messages}
+            questionCount={questionCount}
+            branchCount={branchCount}
+            busy={coachBusy}
+            error={coachError}
+            onAsk={askCoach}
+            onJump={(chatId, messageId) => openChat(chatId, { messageId })}
+            onQuizNow={startRound}
+            onClose={() => setCoachOpen(false)}
+          />
+        )}
       </div>
     </div>
   );
+}
+
+function findChatInTree(chats: Chat[], id: string): Chat | undefined {
+  for (const chat of chats) {
+    if (chat.id === id) return chat;
+    const hit = findChatInTree(chat.children || [], id);
+    if (hit) return hit;
+  }
+  return undefined;
 }

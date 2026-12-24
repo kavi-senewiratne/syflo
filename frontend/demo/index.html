@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Syflo | Chatting with your PDFs</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Serif:ital,wght@0,400;0,700;1,400&display=swap');
+
+  :root {
+    --sidebar-bg: #f8f9fa;
+    --sidebar-border: #e5e7eb;
+    --primary-blue: #3b82f6;
+    --path-color: #60a5fa;
+    --trunk-width: 1px;
+    --elbow-color: #cbd5e1;
+    --chat-bg: #ffffff;
+    --text-primary: #1f2937;
+    --text-secondary: #6b7280;
+    --ai-bubble-bg: #f3f4f6;
+    --highlight-color-1: #fef08a; /* yellow */
+    --highlight-color-2: #bfdbfe; /* blue */
+  }
+
+  body { font-family: 'Inter', sans-serif; background: var(--sidebar-bg); color: var(--text-primary); overflow: hidden; }
+  
+  /* --- Tree Connector Lines (exact CSS to match ChatTree.tsx) --- */
+  .tree-node-wrapper { position: relative; }
+  .trunk {
+    position: absolute; background: var(--elbow-color); pointer-events: none; width: var(--trunk-width); left: -8px;
+  }
+  .trunk.full { bottom: 0; top: 16px; } /* Spans child subtree */
+  .trunk.short { height: 18px; top: -2px; } /* Stops at row middle */
+  .elbow {
+    position: absolute; background: var(--elbow-color); pointer-events: none; left: -8px; width: 14px; height: var(--trunk-width); top: 16px;
+  }
+  .path-active .trunk, .path-active .elbow { background: var(--path-color); }
+  .path-active .trunk.path-thick { width: calc(var(--trunk-width) * 2); }
+
+  /* --- PDF Pane Styling --- */
+  .pdf-content {
+    font-family: 'Noto Serif', serif; line-height: 1.65; color: #111; background: #fff; padding: 40px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); border-radius: 8px; user-select: text;
+  }
+  .pdf-content h2 { font-size: 1.25rem; font-weight: 700; margin-bottom: 0.5rem; color: #000; }
+  .pdf-content p { margin-bottom: 14px; font-size: 0.95rem; }
+  .highlight-yellow { background-color: var(--highlight-color-1); padding: 1px 2px; border-radius: 2px; cursor: pointer; transition: all 0.2s; }
+  .highlight-blue { background-color: var(--highlight-color-2); padding: 1px 2px; border-radius: 2px; cursor: pointer; transition: all 0.2s; }
+
+  /* --- Chat Bubbles --- */
+  .ai-bubble { background: var(--ai-bubble-bg); border-radius: 16px; padding: 14px 18px; margin-bottom: 10px; font-size: 0.95rem; line-height: 1.6; }
+  .user-bubble { background: #dbeafe; border-radius: 16px; padding: 12px 18px; margin-bottom: 10px; text-align: right; font-size: 0.95rem; max-width: 70%; }
+  
+  /* --- Mindmap Nodes --- */
+  .map-node { background: white; border: 1px solid #e2e8f0; padding: 6px 14px; border-radius: 99px; font-size: 0.8rem; cursor: pointer; transition: all 0.15s; white-space: nowrap; }
+  .map-node:hover { background: #eff6ff; border-color: #bfdbfe; transform: translateY(-1px); box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+  .map-node.active { background: #3b82f6; color: white; border-color: #3b82f6; }
+
+  /* --- Floating Popups --- */
+  .popup { position: fixed; background: white; border: 1px solid #e5e7eb; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); padding: 6px; z-index: 999; min-width: 160px; display: none; }
+  .popup-item { padding: 8px 12px; font-size: 0.85rem; border-radius: 4px; cursor: pointer; color: #374151; display: flex; align-items: center; gap: 8px;}
+  .popup-item:hover { background: #f3f4f6; color: #111827; }
+
+  /* --- Themes --- */
+  [data-theme="matrix"] :root { --sidebar-bg: #0a0a0a; --sidebar-border: #1a1a1a; --elbow-color: #22c55e; --path-color: #4ade80; --chat-bg: #0a0a0a; --text-primary: #e2e8f0; --ai-bubble-bg: #111827; }
+  [data-theme="mushroom"] :root { --sidebar-bg: #eff6ff; --sidebar-border: #bfdbfe; --elbow-color: #a5b4fc; --path-color: #60a5fa; --chat-bg: #ffffff; --text-primary: #1e3a8a; --ai-bubble-bg: #dbeafe; }
+  
+  .sidebar-item { padding: 7px 10px; border-radius: 6px; font-size: 0.82rem; cursor: pointer; display: flex; align-items: center; gap: 8px; color: var(--text-secondary); transition: background 0.1s;}
+  .sidebar-item:hover { background: rgba(0,0,0,0.04); color: var(--text-primary); }
+  
+  /* Typing dots */
+  .typing-dots span { display: inline-block; width: 5px; height: 5px; background: #9ca3af; border-radius: 50%; margin-right: 3px; animation: bounce 1.4s infinite ease-in-out both; }
+  .typing-dots span:nth-child(1) { animation-delay: -0.32s; }
+  .typing-dots span:nth-child(2) { animation-delay: -0.16s; }
+  @keyframes bounce { 0%, 80%, 100% { transform: scale(0); } 40% { transform: scale(1); } }
+
+  ::-webkit-scrollbar { width: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 4px; border: 2px solid var(--sidebar-bg); }
+</style>
+</head>
+<body data-theme="default">
+
+<!-- Main root: exact same as App.tsx Line 3443-3472 -->
+<div class="flex h-screen overflow-hidden bg-white relative isolate">
+
+  <!-- Sidebar -->
+  <div class="syflo-sidebar w-64 bg-white border-r border-gray-200 flex flex-col shrink-0">
+    <div class="p-3 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100">Main Chat</div>
+    
+    <!-- Tree Root -->
+    <div id="sidebar-node-main" class="py-1.5 px-2.5 mb-0.5 rounded-md cursor-pointer transition-colors text-sm bg-blue-50 text-blue-700 font-medium mx-2" onclick="switchChat('main')">
+      <span class="flex items-center gap-2 pl-1"><svg class="w-3 h-3 text-blue-400" fill="currentColor" viewBox="0 0 20 20"><path d="M10.707 2.293a1 1 0 00-1.414 0l-7 7a1 1 0 001.414 1.414L4 10.414V17a1 1 0 001 1h2a1 1 0 001-1v-2a1 1 0 011-1h2a1 1 0 011 1v2a1 1 0 001 1h2a1 1 0 001-1v-6.586l.293.293a1 1 0 001.414-1.414l-7-7z"/></svg> Attention Is All You Need</span>
+    </div>
+
+    <!-- Tree Children -->
+    <div id="tree-root" class="pl-[22px]">
+      <!-- Branch 1 -->
+      <div class="relative tree-node-wrapper mb-1 path-active cursor-pointer group">
+        <div class="trunk full"></div>
+        <div class="elbow rounded-sm"></div>
+        
+        <div id="sidebar-node-b1" onclick="switchChat('branch1')" class="pl-[6px] py-1.5 px-2 mb-[2px] cursor-pointer font-medium text-gray-700 bg-white hover:bg-green-50 rounded-md mb-0.5 border border-transparent transition-colors">
+          <div class="flex items-center gap-2 text-[13px] hover:bg-gray-50/50 px-1 py-0.5"
+             <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg>
+             <span class="overflow-hidden text-ellipsis">Why Self-Attention?</span>
+          </div>
+        </div>
+
+        <!-- Branch 1 Child -->
+        <div class="pl-[22px] mt-0.5 relative tree-node-wrapper cursor-pointer">
+          <div class="trunk full"></div>
+          <div class="elbow rounded-sm"></div>
+          
+          <div id="sidebar-node-b2" onclick="switchChat('branch2')" class="pl-[6px] py-1.5 px-2 mb-[2px] cursor-pointer text-sm bg-green-50/20 rounded-md mt-0.5 border-l-[3px] border-blue-400 font-medium">
+            <span class="text-gray-700">Scaled Dot-Product Details</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sidebar Footer -->
+    <div class="mt-auto p-3 border-t border-gray-100 flex gap-2 text-xs text-gray-400">
+       <button class="flex-1 bg-slate-100 hover:bg-slate-200 py-1.5 rounded-md transition">New Chat</button>
+       <button class="bg-blue-600 hover:bg-blue-700 text-white py-1.5 px-3 rounded-md transition font-medium">+</button>
+    </div>
+  </div>
+
+  <!-- Main Content Area -->
+  <div id="main-area" class="syflo-chat-pane flex-1 flex flex-col bg-white overflow-hidden relative">
+    
+    <!-- PDF / View Pane -->
+    <div id="pdf-pane" class="w-[45%] h-full overflow-y-auto p-6 transition-all duration-300 border-r border-gray-100 bg-gray-50/50">
+      <div class="pdf-content">
+        <h2>Attention Is All You Need</h2>
+        <p class="text-sm text-gray-500 mb-4 italic">Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz Kaiser, Illia Polosukhin</p>
+        <h2>Abstract</h2>
+        <p><span class="highlight-yellow" title="Click to branch here...">The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.</span> 
+        They include an encoder and a decoder. The most successful sequence transduction models have long short-term memory RNNs...</p>
+        
+        <h2 class="pt-4">1 Introduction</h2>
+        <p><span class="highlight-blue" title="Click to branch here...">Sequential connection (RNNs) forces a lot of information to be carried in the context vector.</span> 
+        We propose a new simple network architecture, the Transformer, based solely on attention mechanisms...</p>
+        
+        <h2 class="pt-4">3 The Model</h2>
+        <p>The Transformer follows this overall architecture using stacked self-attention and point-wise, fully connected layers for both the encoder and decoder.</p>
+      </div>
+    </div>
+
+    <!-- Chat Area -->
+    <div class="flex-1 flex flex-col bg-white relative transition-all duration-300">
+      <!-- Active Chat Header -->
+      <div id="chat-header" class="px-6 py-4 shrink-0 border-b border-gray-100 flex items-center justify-between bg-white">
+        <h2 id="chat-title" class="text-lg font-medium text-gray-800">Why Self-Attention?</h2>
+        <span class="text-xs bg-yellow-100 text-yellow-700 px-2 py-1 rounded-md border border-yellow-200">Branch: highlighted paragraph</span>
+      </div>
+
+      <!-- Messages -->
+      <div id="chat-messages" class="flex-1 overflow-y-auto pb-[120px] px-6 py-6 space-y-4 bg-white">
+        <!-- Messages injected by JS -->
+      </div>
+
+      <!-- Input -->
+      <div class="p-4 border-t border-gray-100 bg-white">
+        <div class="bg-white border border-blue-200 rounded-xl p-3 shadow-sm ring-2 ring-blue-100 transition-all">
+          <textarea id="chat-input" rows="1" placeholder="Ask about the paper..." class="w-full outline-none text-gray-700 resize-none"></textarea>
+          <div class="flex items-center justify-between mt-3 pt-2 border-t border-gray-50">
+            <div class="flex gap-2">
+              <button class="p-1.5 text-gray-400 hover:bg-gray-100 rounded-md transition"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"></path></svg></button>
+              <button class="p-1.5 text-gray-400 hover:bg-gray-100 rounded-md transition"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"></path></svg></button>
+              <button class="p-1.5 text-gray-400 hover:bg-gray-100 rounded-md transition"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg></button>
+            </div>
+            <div class="flex items-center gap-3">
+              <span class="text-[10px] text-gray-400 uppercase tracking-wider">Gemini Flash</span>
+              <button id="send-btn" class="bg-blue-600 hover:bg-blue-700 text-white p-2 rounded-lg transition shadow-sm"><svg class="w-4 h-4 rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"></path></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Context Info Panel (Mini) -->
+      <div id="context-panel" class="absolute top-4 right-6 bg-gray-50/80 border border-gray-200 text-[10px] text-gray-500 rounded-md px-2 py-1">
+        Source: Vaswani et al. (p.1-2) • 3 contexts
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Context Menu Popup -->
+<div id="pop-context" class="popup shadow-xl border border-gray-200 rounded-lg py-1 bg-white min-w-[200px]">
+  <div class="px-3 py-1.5 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100 mb-1">Chat Actions</div>
+  <div class="popup-item" onclick="createBranch('Why do we need multi-head?')"><span class="w-4 h-4 flex items-center justify-center bg-blue-100 text-blue-600 rounded-full text-[10px]">&gt;</span> Open as branch</div>
+  <div class="popup-item" onclick="createBtw('What is the SPS metric?')"><span class="w-4 h-4 flex items-center justify-center bg-purple-100 text-purple-600 rounded-full text-[10px]">/</span> /btw side question</div>
+  <div class="popup-item" onclick="copyText()"><span class="w-4 h-4 flex items-center justify-center bg-gray-100 text-gray-600 rounded-full text-[10px]">{}</span> Copy to clipboard</div>
+  <div class="px-3 py-1.5 mt-1 border-t border-gray-100"></div>
+</div>
+
+<!-- Definition Popup -->
+<div id="pop-def" class="popup shadow-xl border border-gray-200 rounded-lg p-4 bg-white min-w-[280px]">
+  <div class="flex items-center justify-between mb-2">
+    <span class="font-bold text-gray-800 text-lg" id="def-word">Attention</span>
+    <button onclick="document.getElementById('pop-def').style.display='none'" class="text-gray-400 hover:text-gray-700 font-bold">&times;</button>
+  </div>
+  <p class="italic text-gray-500 mb-3 text-sm">noun, plural: at·ten·tions</p>
+  <p class="text-gray-700 text-sm leading-relaxed" id="def-text"><strong>1.</strong> The process of focusing on a specific object, event, or idea in your thoughts. In Transformer models, <em>attention</em> allows the network to weigh the significance of different parts of the input data dynamically.</p>
+</div>
+
+<script>
+// --- Demo Data: Chats & Messages ---
+const chats = {
+  'main': [
+    { type: 'user', text: "Here is the full text of Attention Is All You Need. Let's start a branch about their architecture.", date: "10:42" },
+    { type: 'ai', text: "Got it. The paper introduces the Transformer, relying entirely on attention mechanisms without recurrence.", date: "10:42", thinking: true },
+  ],
+  'branch1': [
+    { type: 'user', text: "Why did Vaswani et al. decide to move away from recurrent structures entirely?", date: "11:05" },
+    { type: 'ai', text: "Great question. Recurrent connections (like in LSTMs) are inherently sequential — each step depends on the previous one. This creates two bottlenecks:\n\n**1. Parallelization**: You cannot compute all steps simultaneously, making training slow on GPU/TPU clusters.\n**2. Information flow**: Long-range dependencies get diluted as information passes through dozens or hundreds of recurrent steps.\n\nBy removing recurrence entirely, the Transformer can process the entire sequence in parallel.", date: "11:05" },
+  ],
+  'branch2': [
+    { type: 'user', text: "Let's look at the math for scaled dot-product attention.", date: "11:10" },
+    { type: 'ai', text: "Sure. The core equation is:\n\n<span class='font-mono block bg-gray-800 text-blue-300 p-2 rounded mt-1 mb-1'>Attention(Q, K, V) = softmax(QK^T / √d_k)V</span>\n\nKey insight: dividing by \\(\\sqrt{d_k}\\) (the square root of the key dimension size). Without this scaling, the dot products grow large in magnitude, pushing the softmax function into regions with extremely small gradients.", date: "11:10" },
+    { type: 'ai', text: "This scaling trick was introduced by <em>Bahdanau et al.</em>, and it stabilizes the learning process. Notice how the attention weights sum to 1 across all positions — that's what makes it a proper probability distribution.", date: "11:11", typing: true },
+  ]
+};
+
+const pdfHighlights = document.querySelectorAll('.highlight-yellow, .highlight-blue');
+pdfHighlights.forEach(el => {
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    showPopup('pop-context', e.clientX, e.clientY);
+  });
+});
+
+// --- Chat Switching Logic ---
+function switchChat(chatId) {
+  const titleEl = document.getElementById('chat-title');
+  const msgs = document.getElementById('chat-messages');
+  
+  // Update Mindmap visuals — restore active node for current chat context
+  const activeNode = document.querySelector(`.map-node[data-chid="${chatId}"]`) || document.querySelector('.map-node');
+  document.querySelectorAll('.map-node').forEach(n => n.classList.remove('active'));
+  if (activeNode) activeNode.classList.add('active');
+  
+  // Update chat title based on selected chat
+  const titles = { 'main': 'Attention Is All You Need', 'branch1': 'Why Self-Attention?', 'branch2': 'Scaled Dot-Product Details' };
+  if (titles[chatId]) titleEl.textContent = titles[chatId];
+
+  loadMessages(chats[chatId], titles[chatId]);
+}
+
+function loadMessages(msgs, chatTitle) {
+  // Update title if provided
+  const titleEl = document.getElementById('chat-title');
+  if (chatTitle && titleEl && titleEl.textContent !== chatTitle) {
+    titleEl.textContent = chatTitle;
+  }
+  
+  const container = document.getElementById('chat-messages');
+  container.innerHTML = ''; 
+  
+  let delay = 0;
+  msgs.forEach(m => {
+    setTimeout(() => {
+      const div = document.createElement('div');
+      const isUser = m.type === 'user';
+      div.className = `flex mb-4 ${isUser ? 'justify-end' : 'justify-start'} opacity-0 transform translate-y-2 transition-all duration-300`;
+      
+      if (isUser) {
+        div.innerHTML = `<div class="user-bubble shadow-sm border border-blue-100/50">${m.text}</div>`;
+      } else {
+        div.innerHTML = `
+          <div class="ai-bubble w-full max-w-[90%] shadow-sm relative group">
+            ${m.typing || m.thinking ? '<div class="typing-dots"><span></span><span></span><span></span></div>' : m.text}
+            <div class="absolute -left-1 top-2 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer text-gray-300 hover:text-blue-500">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><path d="m9 8 3 3-3 3"></path></svg>
+            </div>
+          </div>`;
+      }
+      
+      container.appendChild(div);
+      // Animate in
+      requestAnimationFrame(() => {
+        div.classList.remove('opacity-0', 'translate-y-2');
+      });
+      
+      // Scroll to bottom
+      const chatArea = document.getElementById('chat-messages');
+      chatArea.scrollTop = chatArea.scrollHeight;
+    }, delay);
+    delay += 400; // Stagger effect
+  });
+}
+
+// --- Popup handling ---
+const ctxPop = document.getElementById('pop-context');
+const defPop = document.getElementById('pop-def');
+
+function showPopup(id, x, y) {
+  const pop = document.getElementById(id);
+  pop.style.display = 'block';
+  
+  // Clamp to viewport
+  const rect = pop.getBoundingClientRect();
+  pop.style.left = (x + rect.width > window.innerWidth ? x - rect.width : x) + 'px';
+  pop.style.top = (y + rect.height > window.innerHeight ? y - rect.height : y) + 'px';
+  
+  // Close on outside click
+  setTimeout(() => {
+    const close = () => { pop.style.display = 'none'; window.removeEventListener('click', close); };
+    window.addEventListener('click', close, { once: true });
+  }, 10);
+}
+
+// --- Helper Functions ---
+function createBranch(topic) {
+  ctxPop.style.display = 'none';
+  alert("In the real app, this would instantly open a new branch chat focused on:\n\n'" + topic + "'");
+}
+
+function copyText() {
+  ctxPop.style.display = 'none';
+  alert("Copied text to clipboard!");
+}
+
+// --- Theme Switching ---
+function changeTheme(theme) {
+  document.body.setAttribute('data-theme', theme);
+}
+
+// Initial Render
+switchChat('main');  // loads 'main' chat with title update
+
+</script>
+
+
+
+</body>
+</html>

@@ -4,6 +4,11 @@
  * Diktierfunktion mit ChatGPT-ähnlichem Klick-Toggle-Verhalten, seit
  * ADR-0004 auf lokalem Whisper statt der Web Speech API:
  *   - startListening() startet, stopListening() stoppt
+ *   - startListening() wärmt Whisper vor (POST /api/transcribe/warm): der
+ *     Kaltstart des whisper-servers (~8 s) läuft, während der Nutzer noch
+ *     spricht, statt nach dem Loslassen auf die Wartezeit zu kommen
+ *     (2026-11-22). Fehler dabei sind still — transcribe startet notfalls
+ *     selbst.
  *   - während der Aufnahme werden die PCM-Samples gepuffert; erst beim
  *     Stoppen wird EIN WAV (16 kHz mono) an POST /api/transcribe geschickt
  *     und der erkannte Text als ein Block per onTranscript übergeben.
@@ -123,6 +128,8 @@ export function useVoiceInput({
     listeningRef.current = true;
     setIsListening(true);
 
+    fetch('/api/transcribe/warm', { method: 'POST' }).catch(() => {});
+
     // KRITISCH: AudioContext synchron im User-Gesture-Stack erstellen.
     // Nach dem async getUserMedia gilt der Klick nicht mehr als Gesture und
     // der Context startet "suspended" — der Analyser liefert dann nur Stille.
@@ -181,6 +188,14 @@ export function useVoiceInput({
     const recorder = recorderRef.current;
     recorderRef.current = null;
 
+    // isTranscribing steht ab JETZT, nicht erst beim fetch: es deckt die
+    // ganze Lücke zwischen Stopp und Transkript ab, auch das Einsammeln der
+    // Samples. ChatArea merkt ein Senden vor, solange das Flag steht (der
+    // Senden-Knopf beendet das Diktat, 2026-11-20) — läge zwischen
+    // isListening=false und isTranscribing=true ein Render, ginge die
+    // Nachricht ohne Transkript ab. Jeder Ausgang (leer, Fehler, fertig)
+    // räumt das Flag im selben Batch wie onTranscript.
+    setIsTranscribing(true);
     (async () => {
       try {
         // Erst die Samples einsammeln, DANN den AudioContext schließen —
@@ -190,26 +205,23 @@ export function useVoiceInput({
         if (!recording || recording.samples.length === 0) return;
 
         const wav = encodeWav16kMono(recording.samples, recording.sampleRate);
-        setIsTranscribing(true);
-        try {
-          const res = await fetch('/api/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'audio/wav' },
-            body: wav,
-          });
-          if (!res.ok) {
-            const detail = await res.json().catch(() => ({} as { error?: string }));
-            throw new Error(detail.error || `transcribe answered ${res.status}`);
-          }
-          const { text } = await res.json();
-          const trimmed = (text || '').trim();
-          if (trimmed) onTranscriptRef.current(trimmed);
-        } finally {
-          setIsTranscribing(false);
+        const res = await fetch('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: wav,
+        });
+        if (!res.ok) {
+          const detail = await res.json().catch(() => ({} as { error?: string }));
+          throw new Error(detail.error || `transcribe answered ${res.status}`);
         }
+        const { text } = await res.json();
+        const trimmed = (text || '').trim();
+        if (trimmed) onTranscriptRef.current(trimmed);
       } catch (e) {
         console.error('[useVoiceInput] transcription failed', e);
         teardownAudio();
+      } finally {
+        setIsTranscribing(false);
       }
     })();
   }, [teardownAudio]);

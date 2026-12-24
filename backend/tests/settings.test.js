@@ -280,3 +280,31 @@ describe('GET /api/settings/ollama-models', () => {
   });
 });
 
+
+// ─── Question correction (ADR-0019) ──────────────────────────────────────────
+// One switch; the language is the App language the frontend sends with every
+// question, so there is nothing else to store.
+
+describe('question correction switch', () => {
+  it('is off on a fresh install', async () => {
+    const get = await request(app).get('/api/settings');
+    expect(get.body.question_correction_enabled).toBe(false);
+  });
+
+  it('turns on and off, alone, without touching the rest', async () => {
+    await request(app).put('/api/settings').send({ custom_instructions: 'Keep me.' });
+    const on = await request(app).put('/api/settings').send({ question_correction_enabled: true });
+    expect(on.status).toBe(200);
+    expect(on.body.question_correction_enabled).toBe(true);
+    expect(on.body.custom_instructions).toBe('Keep me.');
+
+    const off = await request(app).put('/api/settings').send({ question_correction_enabled: false });
+    expect(off.body.question_correction_enabled).toBe(false);
+  });
+
+  it('rejects a non-boolean', async () => {
+    const res = await request(app).put('/api/settings').send({ question_correction_enabled: 'yes' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/question_correction_enabled/);
+  });
+});

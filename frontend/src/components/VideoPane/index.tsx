@@ -22,7 +22,7 @@
  * arrives about four times a second.
  */
 
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ExternalLink, FileText, List, MonitorOff, TvMinimalPlay } from 'lucide-react';
 import { useStrings } from '../../strings';
 import type { HighlightColor, TranscriptHighlight, Video } from '../../types';
@@ -31,6 +31,11 @@ import { activeChapterIndex, parseChapters } from '../../markdown/chapters';
 import { lastTimeMark } from '../../markdown/timeLinks';
 import { activeBlockIndex, parseTranscriptBlocks } from '../../markdown/transcriptBlocks';
 import { showFlashGlow } from '../../flashGlow';
+import { overflowTipFromText } from '../../overflowTip';
+import { BookmarkSource } from '../BookmarkSource';
+import { BookmarkLine } from '../ChatArea/BookmarkLine';
+import { registerDropZone, nearestGap, type DropSpot } from '../../bookmark/dropZones';
+import type { Bookmark } from '../../types';
 
 const PLAYER_ORIGIN = 'https://www.youtube.com';
 // Kanal und Kennung, unter denen ein enablejsapi-Player Befehle annimmt UND
@@ -69,6 +74,8 @@ export interface VideoPaneHandle {
    * (user request 2026-08-16), and put the player on its second.
    */
   showHighlight: (highlightId: string) => void;
+  /** The bookmark line: open the transcript, roll it to the center, flash (ADR-0022). */
+  scrollToBookmark: () => void;
 }
 
 interface Props {
@@ -82,6 +89,17 @@ interface Props {
    * reader who stays on the chapters never pays for it.
    */
   onRequestTranscript?: () => void;
+  // Bookmark (ADR-0022): the tree's bookmark (a video bookmark is a line
+  // between two transcript blocks), the drop from the head symbol, the
+  // note, the owner's card, the two ticks — the PdfView contract.
+  bookmark?: Bookmark | null;
+  onDropBookmark?: (spot: DropSpot) => void;
+  onJumpToBookmark?: () => void;
+  bookmarkEditTick?: number;
+  bookmarkArriveTick?: number;
+  /** Bumped when the card folds (chevron, Save, Escape): only the symbol stays. */
+  bookmarkCloseTick?: number;
+  bookmarkCard?: React.ReactNode;
   /**
    * The overview is being written right now. Without it the pane cannot tell
    * "no answer yet" from "the answer is arriving", and the empty state told
@@ -269,7 +287,9 @@ function markOf(seconds: number): string {
 
 export function VideoPane({
   video, overview, onRequestTranscript, overviewStreaming, overviewTruncated, overviewStoppedEarly, overviewContinuing, onContinueOverview,
-  onTranscriptSelection, transcriptHighlights, onChapterSelection, onHighlightMenu, ref,
+  onTranscriptSelection, transcriptHighlights, onChapterSelection, onHighlightMenu,
+  bookmark, onDropBookmark, onJumpToBookmark, bookmarkEditTick = 0, bookmarkArriveTick = 0, bookmarkCloseTick = 0, bookmarkCard,
+  ref,
 }: Props) {
   const S = useStrings().videoPane;
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -480,7 +500,121 @@ export function VideoPane({
     }, 0);
   }, [transcriptHighlights, seekTo]);
 
-  useImperativeHandle(ref, () => ({ seekTo, showHighlight }), [seekTo, showHighlight]);
+  // ─── Bookmark (ADR-0022) ───
+  // The line sits after the block whose mark is the stored second — or
+  // before the first block when the store says 0 and no block starts there.
+  const videoBookmark = bookmark && bookmark.kind === 'video' ? bookmark : null;
+  const bmSeconds = videoBookmark ? (videoBookmark.anchor as { startSeconds: number }).startSeconds : null;
+  const bookmarkAfterIndex = useMemo(() => {
+    if (bmSeconds === null) return null;
+    let after = -1;
+    blocks.forEach((b, i) => { if (b.seconds !== null && b.seconds <= bmSeconds) after = i; });
+    return after;
+  }, [blocks, bmSeconds]);
+  const [bookmarkFlash, setBookmarkFlash] = useState(false);
+  const [bookmarkStage, setBookmarkStage] = useState<'idle' | 'card'>('idle');
+  const bookmarkTimersRef = useRef<number[]>([]);
+  const clearBookmarkTimers = () => {
+    for (const t of bookmarkTimersRef.current) window.clearTimeout(t);
+    bookmarkTimersRef.current = [];
+  };
+  useEffect(() => () => clearBookmarkTimers(), []);
+  useEffect(() => {
+    setBookmarkStage('idle');
+    setBookmarkFlash(false);
+    clearBookmarkTimers();
+  }, [video.id, videoBookmark?.id]);
+  useEffect(() => {
+    // A drop opens the card right here — no roll, no flash (2026-12-14).
+    if (bookmarkEditTick > 0) { setView('transcript'); setBookmarkStage('card'); }
+  }, [bookmarkEditTick]);
+  useEffect(() => {
+    if (bookmarkCloseTick > 0) setBookmarkStage('idle');
+  }, [bookmarkCloseTick]);
+  // Open the transcript (ask for it if the tree has none yet), wait for the
+  // line, roll it to the center, settle, flash, then `then`.
+  const rollToBookmark = (then?: () => void) => {
+    setView('transcript');
+    if (!video.transcript) onRequestTranscript?.();
+    const reduced = prefersReducedMotion();
+    const startedAt = performance.now();
+    const waitForLine = () => {
+      const scroller = listRef.current;
+      const line = scroller?.querySelector('[data-testid="bookmark-line"]');
+      if (!scroller || !line) {
+        if (performance.now() - startedAt < 10_000) bookmarkTimersRef.current.push(window.setTimeout(waitForLine, 100));
+        return;
+      }
+      line.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
+      if (reduced) { then?.(); return; }
+      let last = scroller.scrollTop;
+      let still = 0;
+      let waited = 0;
+      const tick = window.setInterval(() => {
+        waited += SCROLL_SETTLE_TICK_MS;
+        const now = scroller.scrollTop;
+        still = now === last ? still + 1 : 0;
+        last = now;
+        if (still >= 2 || waited >= SCROLL_SETTLE_MAX_MS) {
+          window.clearInterval(tick);
+          setBookmarkFlash(true);
+          bookmarkTimersRef.current.push(window.setTimeout(() => { setBookmarkFlash(false); then?.(); }, FLASH_MS));
+        }
+      }, SCROLL_SETTLE_TICK_MS);
+      bookmarkTimersRef.current.push(tick);
+    };
+    bookmarkTimersRef.current.push(window.setTimeout(waitForLine, 0));
+  };
+  useEffect(() => {
+    if (bookmarkArriveTick === 0 || bmSeconds === null) return;
+    clearBookmarkTimers();
+    setBookmarkStage('idle');
+    const scroller = listRef.current;
+    if (scroller) scroller.scrollTop = 0;
+    bookmarkTimersRef.current.push(window.setTimeout(() => rollToBookmark(() => setBookmarkStage('card')), prefersReducedMotion() ? 0 : 350));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookmarkArriveTick]);
+  // The drop zone: the gap between two transcript blocks nearest to the
+  // pointer (transcript view only — chapters are not places in the video).
+  useEffect(() => {
+    if (!onDropBookmark) return;
+    return registerDropZone((point) => {
+      const scroller = listRef.current;
+      if (!scroller || view !== 'transcript') return null;
+      const box = scroller.getBoundingClientRect();
+      if (point.x < box.left || point.x > box.right || point.y < box.top || point.y > box.bottom) return null;
+      const rows = Array.from(scroller.querySelectorAll<HTMLElement>('[data-testid="video-transcript-block"]'));
+      const rects = rows.map((r) => r.getBoundingClientRect());
+      const gap = nearestGap(rects, point.y);
+      if (!gap) return null;
+      const ref = rects[Math.max(0, gap.after)];
+      let seconds = 0;
+      for (let i = gap.after; i >= 0; i--) {
+        const sec = blocks[i]?.seconds;
+        if (sec !== null && sec !== undefined) { seconds = sec; break; }
+      }
+      return {
+        kind: 'video',
+        anchor: { startSeconds: gap.after < 0 ? 0 : seconds },
+        line: { left: ref.left, top: gap.y, width: ref.width },
+        key: `video:${gap.after}`,
+      };
+    });
+  }, [onDropBookmark, view, blocks]);
+  const renderBookmarkLine = () => videoBookmark ? (
+    <div data-testid="bookmark-block" className="py-1">
+      <BookmarkLine
+        open={bookmarkStage === 'card'}
+        onToggle={() => setBookmarkStage((st) => (st === 'card' ? 'idle' : 'card'))}
+        flash={bookmarkFlash}
+      />
+      {bookmarkStage === 'card' && bookmarkCard && (
+        <div className="mt-3 max-w-[560px]" data-testid="bookmark-card-slot">{bookmarkCard}</div>
+      )}
+    </div>
+  ) : null;
+
+  useImperativeHandle(ref, () => ({ seekTo, showHighlight, scrollToBookmark: () => rollToBookmark() }), [seekTo, showHighlight]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Der Halo um die aufglühende Marke — dieselbe Gruppe wie im PDF und im Chat
   // (flashGlow.ts, Nutzerwunsch 2026-08-16: überall soll die ganze markierte
@@ -665,15 +799,25 @@ export function VideoPane({
         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-700">
           <TvMinimalPlay size={16} />
         </div>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px] font-semibold text-gray-900" title={video.title}>
+        <div className="min-w-0 flex-1" {...overflowTipFromText({ wide: true })}>
+          <p data-overflow-label="" className="truncate text-[13px] font-semibold text-gray-900">
             {video.title}
           </p>
-          <p className="truncate text-[11.5px] text-gray-500">
+          <p data-overflow-label="" className="truncate text-[11.5px] text-gray-500">
             {video.channel}
             {duration ? `${video.channel ? ' · ' : ''}${duration}` : ''}
           </p>
         </div>
+        {/* The bookmark symbol, LAST at the right end (ADR-0022 §00 A). */}
+        {onDropBookmark && (
+          <BookmarkSource
+            active={Boolean(bookmark)}
+            onDrop={onDropBookmark}
+            onJump={onJumpToBookmark}
+            focusItem="video-bookmark"
+            testId="video-bookmark-source"
+          />
+        )}
       </div>
 
       {/* The player. Kept mounted when embedding is blocked would be pointless,
@@ -933,16 +1077,17 @@ export function VideoPane({
           )
         ) : (
           <div data-testid="video-transcript" className="flex flex-col gap-1.5">
+            {bookmarkAfterIndex === -1 && renderBookmarkLine()}
             {blocks.map((b, i) => (
               // A div with role="button", not a real <button>: text inside a
               // button cannot be dragged over in Chrome, and this row has to
               // do both (variant A of mockup-transcript-selection.html — drag
               // selects, a plain click still seeks). Same repair as the PDF
               // reference links, where anchors were eating the drag.
+              <Fragment key={i}>
               <div
                 role="button"
                 tabIndex={0}
-                key={i}
                 data-testid="video-transcript-block"
                 data-focus-item={`transcript-${i}`}
                 aria-current={i === activeBlock ? 'true' : undefined}
@@ -983,6 +1128,8 @@ export function VideoPane({
                   {paintBlock(b.text, b.offset, transcriptHighlights, { source: 'transcript', testId: 'transcript-highlight', onMenu: onHighlightMenu, flashId })}
                 </span>
               </div>
+              {bookmarkAfterIndex === i && renderBookmarkLine()}
+              </Fragment>
             ))}
           </div>
         )}

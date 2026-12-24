@@ -29,6 +29,19 @@
   (Sole exception: the per-theme logo variants in `Logo.tsx` — their
   colors are fixed brand constants of each theme's logo, documented there.)
 
+## Source parity
+
+- **A feature built for the PDF source applies to the HTML source too — in
+  the same change** (user rule 2026-12-02, after the jump thread and the glow
+  reached HTML six days late and the page had its own flat flash meanwhile).
+  PdfView, HtmlPane and VideoPane are three doors to one reading experience:
+  a jump, a mark, a glow, a popup or a keyboard gesture is one feature with
+  three surfaces, never a PDF feature that HTML "gets later". The HTML page
+  lives in a cross-origin iframe, so the bridge (`backend/bridge/`) is where a
+  measurement or gesture gets its page-side half; `docs/STYLE.md` §7 and
+  `backend/bridge/PROTOCOL.md` show the pattern (jump-to-anchor / anchor-in-view).
+  Before calling a source feature done: tried in the PDF AND in an HTML page.
+
 ## Testing
 
 - Backend: `cd backend && npm test` (Jest; the script sets NODE_OPTIONS).

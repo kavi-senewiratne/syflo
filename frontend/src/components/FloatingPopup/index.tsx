@@ -24,12 +24,14 @@
  */
 
 import { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { X, GitBranch, Loader2, Copy, Check, MessageSquare, Pencil, RotateCcw } from 'lucide-react';
+import { X, GitBranch, Loader2, Copy, Check, MessageSquare, Pencil, RotateCcw, Trash2 } from 'lucide-react';
 import type { HighlightColor, WordPopup } from '../../types';
 import { HIGHLIGHT_COLORS } from '../../types';
 import { useLabels } from '../../hooks/useLabels';
 import { useStrings } from '../../strings';
 import { MathText, clipMathText, hasMath, plainMathText } from '../MathText';
+import { NoteField } from '../NoteField';
+import type { useVoiceInput } from '../../hooks/useVoiceInput';
 
 interface Props {
   popup: WordPopup | null;
@@ -55,6 +57,22 @@ interface Props {
   // dead button reads as a lost click (user report 2026-08-08). Both footer
   // actions lock so the same selection can't be spent twice.
   creating?: boolean;
+  // Note on the highlight behind this popup (design/mockup-notes.html §01,
+  // 2026-11-20). `noteText` is null/undefined until a color pick has
+  // persisted the mark — only then is there something to hang a note on,
+  // and only then does the field appear under the swatch row.
+  noteText?: string | null;
+  onSaveNote?: (text: string) => void | Promise<void>;
+  voiceRecorderFactory?: Parameters<typeof useVoiceInput>[0]['recorderFactory'];
+  // An EXISTING mark opened in this popup (design/mockup-highlight-popup-
+  // full.html, variant B, decided 2026-11-20): a click on a mark used to open
+  // a small recolor/note/delete menu, now it opens this popup, so the
+  // definition, the quote and the branch are one click away from every mark.
+  // `onDelete` puts the trash between copy and close; `onOpenLinkedChat` is
+  // set when the mark already has a chat — the footer then opens THAT chat
+  // instead of branching a second one from the same passage.
+  onDelete?: () => void;
+  onOpenLinkedChat?: () => void;
 }
 
 // Tailwind doesn't pick up dynamic class names, so we keep an explicit map.
@@ -78,6 +96,11 @@ export function FloatingPopup({
   activeColor = 'yellow',
   onAskInChat,
   creating = false,
+  noteText,
+  onSaveNote,
+  voiceRecorderFactory,
+  onDelete,
+  onOpenLinkedChat,
 }: Props) {
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
   const S = useStrings().floatingPopup;
@@ -121,7 +144,11 @@ export function FloatingPopup({
   };
 
   // Recalculate the popup position whenever a new word is right-clicked.
-  useEffect(() => {
+  // A layout effect, not an effect: the card mounts at the stale position
+  // (0,0 the first time) and an effect would let that frame reach the
+  // screen before moving it — one flash in the top-left corner on every
+  // open (user report 2026-11-21: "der Übergang ist nicht so smooth").
+  useLayoutEffect(() => {
     if (!popup) return;
     draggedRef.current = false;
     setPos(clampToViewport(popup.x + 12, popup.y + 12));
@@ -137,15 +164,23 @@ export function FloatingPopup({
   // Wegklicken sichtbar den Stil). mousedown statt click, damit der Zustand
   // schon aufgeräumt ist, BEVOR eine neue Auswahl beginnt — React flusht
   // den State-Update synchron am Ende des mousedown-Handlers.
+  // The listeners live for the whole life of one popup and read the latest
+  // onClose through a ref: re-attaching them on every render made them the
+  // "removed" listener whenever another layer (the drawer, the delete
+  // dialog) closed on the same Escape and re-rendered the app first — the
+  // browser skips a listener removed mid-dispatch, and the popup stayed
+  // (Playwright, 2026-11-20).
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!popup) return;
     const onDocMouseDown = (e: MouseEvent) => {
       const card = cardRef.current;
       if (card && e.target instanceof Node && card.contains(e.target)) return;
-      onClose();
+      onCloseRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     document.addEventListener('mousedown', onDocMouseDown);
     document.addEventListener('keydown', onKey);
@@ -153,7 +188,7 @@ export function FloatingPopup({
       document.removeEventListener('mousedown', onDocMouseDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [popup, onClose]);
+  }, [popup]);
 
   // Re-clamp against the MEASURED height after render and whenever the card
   // grows (definition loaded, color row appeared, edit mode opened) — the
@@ -278,15 +313,30 @@ export function FloatingPopup({
             <p className="font-semibold text-sm text-gray-900 break-words">"<MathText text={headerText} />"</p>
           )}
         </div>
+        {/* The popup clips (`overflow-hidden` for its rounded corners), and these
+            buttons sit against its top-right corner: a tip above or centred would
+            be cut at the edge (user report 2026-11-20, the trash's tip in Matrix
+            showed as a green sliver). So the tips open below and end-aligned. */}
         <div className="shrink-0 flex items-center gap-0.5 -mr-1 -mt-0.5">
           <button
             onClick={handleCopy}
             aria-label={copied ? S.copiedAria : S.copyText}
-            data-tip={copied ? S.copiedTitle : S.copyText}
+            data-tip={copied ? S.copiedTitle : S.copyText} data-tip-below="" data-tip-end=""
             className="p-1 rounded-md text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors"
           >
             {copied ? <Check size={15} className="text-green-600" /> : <Copy size={15} />}
           </button>
+          {onDelete && (
+            <button
+              onClick={onDelete}
+              aria-label={S.deleteHighlight}
+              data-tip={S.deleteHighlight} data-tip-below="" data-tip-end=""
+              data-testid="popup-delete-highlight"
+              className="p-1 rounded-md text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors"
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
           <button
             onClick={onClose}
             aria-label={S.close}
@@ -306,7 +356,7 @@ export function FloatingPopup({
             <span>{S.loadingDefinition}</span>
           </div>
         ) : (
-          <p className="text-sm text-gray-700 leading-relaxed whitespace-pre-wrap"><MathText text={explanation} /></p>
+          <p className="syflo-content-in text-sm text-gray-700 leading-relaxed whitespace-pre-wrap"><MathText text={explanation} /></p>
         )}
       </div>
 
@@ -406,6 +456,19 @@ export function FloatingPopup({
               })}
             </div>
           )}
+          {/* The note field — the standard dialog field with the microphone
+              inside (mockup-notes.html §01, variant A): appears once the mark
+              exists, Enter or leaving the field saves, no save button. */}
+          {!editingLabels && onSaveNote && noteText !== undefined && noteText !== null && (
+            <div className="mt-1 pb-2" data-testid="popup-note-section">
+              <NoteField
+                value={noteText}
+                onSave={onSaveNote}
+                voiceRecorderFactory={voiceRecorderFactory}
+                testId="popup-note-field"
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -435,25 +498,38 @@ export function FloatingPopup({
                 {S.askInChat}
               </button>
             )}
-            <button
-              onClick={() => onOpenChildChat(popup.word, popup.context)}
-              // Bewusst identisch zum "Ask in chat"-Button (Nutzer-Entscheidung
-              // 2026-07-20): gleiche Fläche, gleiche Farbe, gleiche Theme-Outline —
-              // die Reihenfolge allein kommuniziert die Priorität.
-              // Während der Erstellung bleibt die Fläche unverändert, nur Icon
-              // und Beschriftung wechseln — der Knopf springt nicht.
-              disabled={creating}
-              aria-busy={creating || undefined}
-              className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-lg text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors disabled:hover:bg-blue-50 disabled:cursor-default"
-              data-testid="popup-open-child-chat"
-            >
-              {creating ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
+            {onOpenLinkedChat ? (
+              // The mark already has its chat: one passage, one branch. Same
+              // pill as "Open as new chat", so the footer keeps its shape.
+              <button
+                onClick={onOpenLinkedChat}
+                className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-lg text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors"
+                data-testid="popup-open-linked-chat"
+              >
                 <GitBranch size={14} />
-              )}
-              {creating ? S.creatingChat : S.openAsNewChat}
-            </button>
+                {S.openLinkedChat}
+              </button>
+            ) : (
+              <button
+                onClick={() => onOpenChildChat(popup.word, popup.context)}
+                // Bewusst identisch zum "Ask in chat"-Button (Nutzer-Entscheidung
+                // 2026-07-20): gleiche Fläche, gleiche Farbe, gleiche Theme-Outline —
+                // die Reihenfolge allein kommuniziert die Priorität.
+                // Während der Erstellung bleibt die Fläche unverändert, nur Icon
+                // und Beschriftung wechseln — der Knopf springt nicht.
+                disabled={creating}
+                aria-busy={creating || undefined}
+                className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-lg text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors disabled:hover:bg-blue-50 disabled:cursor-default"
+                data-testid="popup-open-child-chat"
+              >
+                {creating ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <GitBranch size={14} />
+                )}
+                {creating ? S.creatingChat : S.openAsNewChat}
+              </button>
+            )}
           </>
         )}
       </div>

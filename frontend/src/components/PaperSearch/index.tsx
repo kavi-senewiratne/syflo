@@ -26,6 +26,7 @@ import { allCandidatesBlocked } from './blockedHosts';
 import { useStrings } from '../../strings';
 import { MathText } from '../MathText';
 import type { SearchResult } from '../../types';
+import { overflowTipFromText } from '../../overflowTip';
 
 type Availability = 'open' | 'manual' | 'paywalled';
 
@@ -212,10 +213,10 @@ export function PaperSearchModal({ onClose, onImport }: Props) {
                     data-testid={`paper-search-result-${r.id}`}
                     className="px-2 py-3 grid grid-cols-[1fr_auto] gap-4 items-center"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0" {...overflowTipFromText()}>
                       {/* arXiv titles routinely carry $…$ math (audit 2026-07-28) */}
                       <h4 className="text-sm font-semibold text-gray-900 leading-tight"><MathText text={r.title} /></h4>
-                      <p className="text-xs text-gray-500 mt-0.5 truncate">
+                      <p data-overflow-label="" className="text-xs text-gray-500 mt-0.5 truncate">
                         {r.authors.slice(0, 3).join(', ')}
                         {r.authors.length > 3 ? ' et al.' : ''}
                         {r.year ? ` · ${r.year}` : ''}

@@ -107,15 +107,20 @@ describe('highlights over KaTeX formulas', () => {
     expect(formula(root).hasAttribute('data-syflo-hl-linked')).toBe(false);
   });
 
-  it('paints a whole formula for the drawer flash too', () => {
+  it('flashes a whole formula as one overlay box, the prose as ranges', () => {
+    // Since 2026-11-22 the jump flash lives entirely in the overlay groups
+    // (flashGlow.ts): nothing on the formula box or in CSS.highlights changes.
     const root = makeRoot();
     paintFlashChatRange('m1', root, { startOffset: 0, endOffset: 16, color: 'green' });
 
-    expect(formula(root).getAttribute('data-syflo-hl-flash')).toBe('green');
-    expect(painted('syflo-chat-hl-flash-green')).toEqual(['Before ', ' after']);
+    expect(formula(root).hasAttribute('data-syflo-hl-flash')).toBe(false);
+    expect(painted('syflo-chat-hl-flash-green')).toEqual([]);
+    const layer = document.querySelector('[data-syflo-flash-glow]');
+    expect(layer).not.toBeNull();
+    expect(layer!.querySelector('.syflo-hl-flash-lift')?.getAttribute('data-color')).toBe('green');
 
     paintFlashChatRange('m1', root, null);
-    expect(formula(root).hasAttribute('data-syflo-hl-flash')).toBe(false);
+    expect(document.querySelector('[data-syflo-flash-glow]')).toBeNull();
   });
 
   it('keeps painting plain prose in one range when no formula is involved', () => {

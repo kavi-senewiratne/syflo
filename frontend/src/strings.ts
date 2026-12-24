@@ -34,12 +34,12 @@ const en = {
     },
     language: {
       appLanguage: 'App language',
-      note: 'Applies instantly to the interface, automatic messages — like the prompt that creates the Video overview — and Explain answers.',
-      howTitle: 'How language works',
-      howNote: 'Chat replies mirror the language of your own message — ask in English, get English. The app language only sets what Syflo writes on its own.',
       dictation: 'Dictation',
       dictationBadge: 'Automatic · German + English',
-      dictationNote: 'Detects the spoken language on its own — mixed sentences included. There is nothing to configure.',
+      // Question correction (ADR-0019, mockup-german-correction §03 A2): one
+      // switch, the language is the App language — this copy names it.
+      correction: 'Correct my questions',
+      correctionAria: 'Correct my questions before sending',
     },
     instructions: {
       label: 'Custom instructions',
@@ -136,7 +136,7 @@ const en = {
       refreshList: 'Refresh model list',
       rowInstalled: 'Installed',
       rowCanThink: ' · can think',
-      ollamaUnreachable: "Ollama isn't reachable at localhost:11434 — start it to manage your local models.",
+      ollamaUnreachable: "Ollama isn't reachable at localhost:11434. Syflo starts it by itself once it is installed — install Ollama, or start it yourself if it lives somewhere Syflo can't find.",
       // No data-fate sentence here — that lives in dataNotes.ollama.
       // The link under the Linux one-liner: it opens the download page, so
       // the label says that — "Install" next to a copyable command read as
@@ -253,6 +253,9 @@ const en = {
     branchedFrom: 'Branched from ',
     emptyChatTitle: 'Start the conversation',
     emptyChatHint: 'Right-click any word in a response to get a definition or branch a new chat.',
+    // One-time suggestion pills over the composer (mockup-suggestions.html).
+    suggestOverview: 'Give me an overview of the content.',
+    suggestMeaning: 'What does this mean here?',
     scrollToLatest: 'Scroll to latest',
     dropFiles: 'Drop files to attach',
     attachmentsHeading: 'Attachments',
@@ -260,6 +263,11 @@ const en = {
     // /btw in the slash menu — the one place the command is discovered, so
     // the description carries the promise instead of a line in the composer.
     btwCommandDesc: 'Ask a side question — not saved to this chat',
+    // /note (design/mockup-notes.html §01b): a note on this chat, never sent
+    // to the model.
+    noteCommandDesc: 'Keep a note on this chat',
+    noteLineLabel: 'Note',
+    noteLineEdit: 'Edit note',
     // /branch (design/mockup-branch-command.html). The command name is not
     // translated — same rule as /btw — but everything around it is.
     branchCommandDesc: 'Open a branch on a topic you type',
@@ -466,6 +474,20 @@ const en = {
     interrupted: 'Interrupted',
     failed: 'The answer could not be generated.',
     retry: 'Try again',
+    // "Ask differently" (design/mockup-ask-again.html, 2026-11-20): the quiet
+    // pill under the chat's last question, the editor's exits, and the one
+    // honest line before the old pair is replaced.
+    reask: 'Ask differently',
+    reaskSubmit: 'Ask again',
+    reaskCancel: 'Cancel',
+    reaskAriaLabel: 'Reworded question',
+    reaskHighlightsLost: (n: number) =>
+      n === 1 ? '1 highlight will be lost' : `${n} highlights will be lost`,
+    // Question correction (ADR-0019, mockup-german-correction §01 B2): the
+    // overline of the card under a corrected question, and the ring line
+    // while the correction runs (§02 A).
+    correction: 'Correction',
+    correcting: 'Correcting',
     queuedNext: 'Waiting — up next',
     queued: (ahead: number) =>
       ahead === 1 ? 'Waiting — 1 request ahead' : `Waiting — ${ahead} requests ahead`,
@@ -541,6 +563,12 @@ const en = {
     openFeedback: 'Send feedback',
     switchToMindMap: 'Switch to Mind Map',
     switchToChat: 'Switch to Chat',
+    // Notes view (design/mockup-notes.html §03): the head button switches the
+    // middle column to the all-notes page, the sidebar lists the trees.
+    switchToNotes: 'Show all notes',
+    switchNotesToChat: 'Back to chat',
+    notesHeading: 'Notes',
+    noNotes: 'No notes yet — pick a highlight color and write one, or type /note in a chat.',
     rename: 'Rename',
     delete: 'Delete',
     deleteChatTitle: 'Delete chat?',
@@ -758,6 +786,8 @@ const en = {
     title: 'Highlights',
     close: 'Close highlights',
     all: 'All',
+    // Filter chip for marks that carry a note (mockup-notes.html §02).
+    withNote: 'With note',
     empty: 'No highlights yet — select text and right-click to highlight.',
     pdfSource: (page: number) => `PDF · p. ${page}`,
     // The video marks name their moment — the transcript's answer to a page
@@ -849,6 +879,31 @@ const en = {
     // Shown in place of openAsNewChat while the branch is being created —
     // the wait is the passage-title lookup (see chat/passageTitle.ts).
     creatingChat: 'Creating chat…',
+    // An existing mark opened in the popup (design/mockup-highlight-popup-
+    // full.html, variant B, 2026-11-20): the trash in the header, and the
+    // footer offers the mark's own chat instead of a second branch.
+    openLinkedChat: 'Open linked chat',
+    deleteHighlight: 'Delete highlight',
+  },
+  // The question before a mark with a note or a linked chat is deleted
+  // (mockup §02): the same anatomy as "Delete chat?" in the sidebar. Each
+  // consequence line appears only when it applies.
+  // The question before a note is deleted from its menu (user rule
+  // 2026-11-22: every delete asks first).
+  deleteNoteDialog: {
+    title: 'Delete note?',
+    removed: 'Will be permanently removed.',
+    markStays: 'The highlight stays.',
+    cancel: 'Cancel',
+    delete: 'Delete',
+  },
+  deleteHighlightDialog: {
+    title: 'Delete highlight?',
+    removed: 'Will be permanently removed.',
+    removedWithNote: 'Will be permanently removed, along with its note.',
+    chatStays: 'The linked chat stays.',
+    cancel: 'Cancel',
+    delete: 'Delete',
   },
   // Citation card — the popup a clicked reference link opens
   // (design/mockup-paper-reference-links.html). The STATE lives in the door:
@@ -926,10 +981,36 @@ const en = {
   // Aktions-Menü eines bestehenden Highlights (PDF & Chat-Text) — war bis
   // 2026-07-25 hartkodiert englisch (Bug-Report). "Highlight" bleibt als
   // Fachwort auch im Deutschen stehen (CONTEXT.md-Glossar).
-  highlightMenu: {
-    changeColor: 'Change color',
-    openLinkedChat: 'Open linked chat',
-    deleteHighlight: 'Delete highlight',
+  // The one note field (components/NoteField.tsx, mockup-notes.html §01).
+  // Right-click menu of a note (design/mockup-note-delete.html, 2026-11-21).
+  noteMenu: {
+    deleteNote: 'Delete note',
+  },
+  noteField: {
+    placeholder: 'Note',
+    ariaLabel: 'Note',
+    startRecording: 'Dictate',
+    stopRecording: 'Stop recording',
+    transcribing: 'Transcribing…',
+    save: 'Save',
+    saving: 'Saving…',
+    saved: 'Saved',
+    send: 'Send',
+  },
+  // All-notes page (mockup-notes.html §03): one page, grouped by tree.
+  notesPage: {
+    title: 'Notes',
+    searchPlaceholder: 'Search notes',
+    empty: 'No notes yet — pick a highlight color and write one, or type /note in a chat.',
+    noMatches: 'No note matches.',
+    freeNote: '/note',
+    pdfSource: (page: number) => `PDF · p. ${page}`,
+    transcriptSource: (mark: string) => `Transcript · ${mark}`,
+    chapterSource: (mark: string) => `Chapter · ${mark}`,
+    chatSource: (title: string) => `Chat · ${title}`,
+    htmlSource: (section: string | null) => (section ? `HTML · ${section}` : 'HTML'),
+    openNote: 'Open in chat',
+    dateLocale: 'en-US',
   },
   pdfView: {
     zoomOut: 'Zoom out',
@@ -937,6 +1018,7 @@ const en = {
     previousPage: 'Previous page',
     nextPage: 'Next page',
     loadError: (msg: string) => `Could not load PDF: ${msg}`,
+    outline: 'Sections of this paper',
   },
   parentContext: {
     badge: 'parent chat',
@@ -951,6 +1033,88 @@ const en = {
     // Filter chips above the map — same wording as the highlights drawer.
     filterAll: 'All',
     filterHidden: (shown: number, total: number) => `${shown} / ${total} nodes shown`,
+  },
+  // Bookmark (ADR-0022, design/mockup-resume.html): the drag symbol in the
+  // column heads, the line / margin mark with its note, and the card that
+  // greets the learner on the next open.
+  bookmark: {
+    dragTip: 'Drag to where you stopped',
+    jumpTip: 'Go to the bookmark',
+    notePlaceholder: 'Note …',
+    cardTitle: 'Bookmark',
+    done: 'Done',
+    save: 'Save',
+    collapse: 'Collapse',
+    // Three short lines, the lead in bold, no lesson title (you are in the
+    // document already) and no sentence end (mockup-resume §11, 2026-12-15):
+    // "12 questions · 35 minutes", "Last “…”", "6 branches to test".
+    overviewQuestions: (_n: number, _title: string, minutes: number): string =>
+      minutes > 0 ? ` · ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}` : '',
+    overviewQuestionsLead: (n: number) => (n === 1 ? '1 question' : `${n} questions`),
+    overviewLastLead: 'Last',
+    overviewLast: (text: string) => ` “${text}”`,
+    overviewDueLead: (n: number): string => (n === 1 ? '1 branch' : `${n} branches`),
+    overviewDue: (_n: number, _due: number) => ' to test',
+    test: (n: number) => `Test knowledge ${n}`,
+    sidebarSection: 'Bookmarks',
+    failed: (msg: string) => `Could not save the bookmark: ${msg}`,
+  },
+  // Learning map (ADR-0020, design/mockup-learning-map.html): the map's
+  // header chips, the Lern-Coach column, cross links and the review round.
+  learningMap: {
+    marks: 'Marks',
+    marksAll: 'All',
+    links: 'Links',
+    linksState: (fixed: number, fresh: number) => (fresh > 0 ? `${fixed} fixed · ${fresh} new` : `${fixed}`),
+    proposeLinks: 'Suggest more',
+    proposing: 'Looking…',
+    noProposals: 'No new link found',
+    linkConfirm: 'Right',
+    linkReject: 'Discard',
+    linkRemove: 'Remove link',
+    // The side question a click on an arc puts into the composer.
+    linkQuestion: (a: string, b: string) => `/btw How are “${a}” and “${b}” related?`,
+    test: 'Test knowledge',
+    roundOf: (at: number, total: number) => `${at} of ${total}`,
+    endRound: 'End round',
+    nothingToTest: 'Nothing to test yet — ask a question in a branch first.',
+    coach: 'Learning coach',
+    closeCoach: 'Close coach',
+    resizeCoachColumn: 'Resize coach column',
+    coachHint: (questions: number, branches: number) => `Knows your ${questions} questions and ${branches} findings, not the paper.`,
+    chipUnsure: 'Where was I unsure?',
+    chipPatterns: 'Which thinking patterns do I learn here?',
+    chipTips: 'How do I learn better?',
+    answerFrom: (date: string) => `Answer from ${date}`,
+    askAgain: 'Ask again',
+    composerPlaceholder: 'Ask about your learning …',
+    thinking: 'Thinking …',
+    coachFailed: (msg: string) => `The coach could not answer: ${msg}`,
+    yourQuestions: 'Your questions:',
+    noQuestions: 'none',
+    quoteFrom: (text: string, date: string) => `“${text}” (${date})`,
+    openBranch: 'Open branch',
+    quizNow: (n: number) => (n === 1 ? 'Test 1 branch now' : `Test ${n} branches now`),
+    // Review card under the node.
+    yourQuestionFrom: (date: string) => `Your question from ${date}`,
+    fromYourQuestion: (date: string) => `From your question of ${date}`,
+    answerPlaceholder: 'Your answer …',
+    verdictRight: 'Right in essence.',
+    verdictPartial: 'Half of it.',
+    verdictWrong: 'Not yet.',
+    alsoSaid: (missing: string) => `Back then it also said: ${missing}`,
+    next: 'Next',
+    back: 'Back',
+    skip: 'Skip',
+    answerBackThen: 'Answer back then',
+    thinkingPattern: 'Thinking pattern',
+    receiptRight: 'Right · noted',
+    receiptPattern: 'Pattern noted',
+    dueToday: 'today',
+    dueIn: (days: number) => (days === 1 ? '1 day' : `${days} days`),
+    reviewFailed: (msg: string) => `Could not compare: ${msg}`,
+    // The door on a chosen card (mockup-learning-map §16 A).
+    toChat: 'To chat',
   },
   app: {
     newChatTitle: 'New Chat',
@@ -1005,12 +1169,10 @@ const de: Strings = {
     },
     language: {
       appLanguage: 'App-Sprache',
-      note: 'Wirkt sofort auf die Oberfläche, automatische Nachrichten — etwa den Prompt, der die Video overview erzeugt — und Explain-Antworten.',
-      howTitle: 'So funktioniert die Sprache',
-      howNote: 'Chat-Antworten spiegeln die Sprache deiner eigenen Nachricht — wer auf Englisch fragt, bekommt Englisch. Die App-Sprache bestimmt nur, was Syflo von sich aus schreibt.',
       dictation: 'Diktat',
       dictationBadge: 'Automatisch · Deutsch + Englisch',
-      dictationNote: 'Erkennt die gesprochene Sprache selbst — auch gemischte Sätze. Hier gibt es nichts einzustellen.',
+      correction: 'Meine Fragen korrigieren',
+      correctionAria: 'Meine Fragen vor dem Senden korrigieren',
     },
     instructions: {
       label: 'Eigene Anweisungen',
@@ -1095,7 +1257,7 @@ const de: Strings = {
       refreshList: 'Modell-Liste aktualisieren',
       rowInstalled: 'Installiert',
       rowCanThink: ' · kann denken',
-      ollamaUnreachable: 'Ollama ist unter localhost:11434 nicht erreichbar — starte es, um deine lokalen Modelle zu verwalten.',
+      ollamaUnreachable: 'Ollama ist unter localhost:11434 nicht erreichbar. Syflo startet es selbst, sobald es installiert ist — installiere Ollama, oder starte es selbst, wenn es an einem Ort liegt, den Syflo nicht findet.',
       installOllama: 'ollama.com öffnen',
       library: {
         hardwareLabel: 'Dein Rechner',
@@ -1181,11 +1343,16 @@ const de: Strings = {
     branchedFrom: 'Branch aus ',
     emptyChatTitle: 'Beginne das Gespräch',
     emptyChatHint: 'Rechtsklicke ein beliebiges Wort in einer Antwort für eine Definition — oder öffne einen neuen Branch.',
+    suggestOverview: 'Gib mir einen Überblick über den Inhalt.',
+    suggestMeaning: 'Was bedeutet das hier?',
     scrollToLatest: 'Zur neuesten Nachricht springen',
     dropFiles: 'Dateien hier ablegen',
     attachmentsHeading: 'Anhänge',
     feedbackCommandDesc: 'Feedback oder eine Idee an das Syflo-Team senden',
     btwCommandDesc: 'Nebenfrage stellen — wird nicht in diesem Chat gespeichert',
+    noteCommandDesc: 'Notiz zu diesem Chat festhalten',
+    noteLineLabel: 'Notiz',
+    noteLineEdit: 'Notiz bearbeiten',
     branchCommandDesc: 'Branch zu einem selbst getippten Thema öffnen',
     branchUnder: (title: string) => `unter ${title}`,
     branchTargetHeading: 'Branch anlegen unter',
@@ -1319,6 +1486,14 @@ const de: Strings = {
     interrupted: 'Unterbrochen',
     failed: 'Die Antwort konnte nicht erzeugt werden.',
     retry: 'Erneut versuchen',
+    reask: 'Anders stellen',
+    reaskSubmit: 'Neu fragen',
+    reaskCancel: 'Abbrechen',
+    reaskAriaLabel: 'Umformulierte Frage',
+    reaskHighlightsLost: (n: number) =>
+      n === 1 ? '1 Highlight geht verloren' : `${n} Highlights gehen verloren`,
+    correction: 'Korrektur',
+    correcting: 'Korrektur',
     queuedNext: 'Wartet — als Nächstes dran',
     queued: (ahead: number) =>
       ahead === 1 ? 'Wartet — 1 Anfrage davor' : `Wartet — ${ahead} Anfragen davor`,
@@ -1375,6 +1550,10 @@ const de: Strings = {
     openFeedback: 'Feedback senden',
     switchToMindMap: 'Zur Mind Map wechseln',
     switchToChat: 'Zum Chat wechseln',
+    switchToNotes: 'Alle Notizen anzeigen',
+    switchNotesToChat: 'Zurück zum Chat',
+    notesHeading: 'Notizen',
+    noNotes: 'Noch keine Notizen — wähle eine Highlight-Farbe und schreib eine, oder tippe /note in einem Chat.',
     rename: 'Umbenennen',
     delete: 'Löschen',
     deleteChatTitle: 'Chat löschen?',
@@ -1547,6 +1726,7 @@ const de: Strings = {
     title: 'Highlights',
     close: 'Highlights schließen',
     all: 'Alle',
+    withNote: 'Mit Notiz',
     empty: 'Noch keine Highlights — markiere Text und rechtsklicke, um zu highlighten.',
     pdfSource: (page: number) => `PDF · S. ${page}`,
     transcriptSource: (mark: string) => `Transcript · ${mark}`,
@@ -1616,6 +1796,23 @@ const de: Strings = {
     askInChat: 'Ask in chat',
     openAsNewChat: 'Als neuen Chat öffnen',
     creatingChat: 'Chat wird erstellt …',
+    openLinkedChat: 'Verknüpften Chat öffnen',
+    deleteHighlight: 'Highlight löschen',
+  },
+  deleteNoteDialog: {
+    title: 'Notiz löschen?',
+    removed: 'Wird endgültig entfernt.',
+    markStays: 'Das Highlight bleibt.',
+    cancel: 'Abbrechen',
+    delete: 'Löschen',
+  },
+  deleteHighlightDialog: {
+    title: 'Highlight löschen?',
+    removed: 'Wird endgültig entfernt.',
+    removedWithNote: 'Wird endgültig entfernt, zusammen mit der Notiz.',
+    chatStays: 'Der verknüpfte Chat bleibt.',
+    cancel: 'Abbrechen',
+    delete: 'Löschen',
   },
   citationCard: {
     reference: (label: string) => `Referenz ${label}`,
@@ -1655,10 +1852,33 @@ const de: Strings = {
     downloadBlocked: 'Der Download wurde blockiert. Speichere das PDF beim Verlag und lade es in einen neuen Baum hoch.',
     close: 'Schließen',
   },
-  highlightMenu: {
-    changeColor: 'Farbe ändern',
-    openLinkedChat: 'Verknüpften Chat öffnen',
-    deleteHighlight: 'Highlight löschen',
+  noteMenu: {
+    deleteNote: 'Notiz löschen',
+  },
+  noteField: {
+    placeholder: 'Notiz',
+    ariaLabel: 'Notiz',
+    startRecording: 'Diktieren',
+    stopRecording: 'Aufnahme beenden',
+    transcribing: 'Wird erkannt…',
+    save: 'Sichern',
+    saving: 'Wird gesichert…',
+    saved: 'Gesichert',
+    send: 'Senden',
+  },
+  notesPage: {
+    title: 'Notizen',
+    searchPlaceholder: 'Notizen durchsuchen',
+    empty: 'Noch keine Notizen — wähle eine Highlight-Farbe und schreib eine, oder tippe /note in einem Chat.',
+    noMatches: 'Keine Notiz passt.',
+    freeNote: '/note',
+    pdfSource: (page: number) => `PDF · S. ${page}`,
+    transcriptSource: (mark: string) => `Transcript · ${mark}`,
+    chapterSource: (mark: string) => `Kapitel · ${mark}`,
+    chatSource: (title: string) => `Chat · ${title}`,
+    htmlSource: (section: string | null) => (section ? `HTML · ${section}` : 'HTML'),
+    openNote: 'Im Chat öffnen',
+    dateLocale: 'de-DE',
   },
   pdfView: {
     zoomOut: 'Verkleinern',
@@ -1666,6 +1886,7 @@ const de: Strings = {
     previousPage: 'Vorherige Seite',
     nextPage: 'Nächste Seite',
     loadError: (msg: string) => `PDF konnte nicht geladen werden: ${msg}`,
+    outline: 'Abschnitte dieses Papers',
   },
   parentContext: {
     badge: 'Elternchat',
@@ -1677,6 +1898,77 @@ const de: Strings = {
     outcomePending: 'Ergebnis folgt …',
     filterAll: 'Alle',
     filterHidden: (shown: number, total: number) => `${shown} / ${total} Knoten sichtbar`,
+  },
+  bookmark: {
+    dragTip: 'Dorthin ziehen, wo du aufgehört hast',
+    jumpTip: 'Zum Lesezeichen',
+    notePlaceholder: 'Notiz …',
+    cardTitle: 'Lesezeichen',
+    done: 'Erledigt',
+    save: 'Speichern',
+    collapse: 'Zuklappen',
+    overviewQuestions: (_n: number, _title: string, minutes: number): string =>
+      minutes > 0 ? ` · ${minutes} ${minutes === 1 ? 'Minute' : 'Minuten'}` : '',
+    overviewQuestionsLead: (n: number) => (n === 1 ? '1 Frage' : `${n} Fragen`),
+    overviewLastLead: 'Zuletzt',
+    overviewLast: (text: string) => ` „${text}“`,
+    overviewDueLead: (n: number): string => (n === 1 ? '1 Zweig' : `${n} Zweige`),
+    overviewDue: (_n: number, _due: number) => ' zu testen',
+    test: (n: number) => `Wissen testen ${n}`,
+    sidebarSection: 'Lesezeichen',
+    failed: (msg: string) => `Lesezeichen nicht gespeichert: ${msg}`,
+  },
+  learningMap: {
+    marks: 'Markierungen',
+    marksAll: 'Alle',
+    links: 'Verbindungen',
+    linksState: (fixed: number, fresh: number) => (fresh > 0 ? `${fixed} fest · ${fresh} neu` : `${fixed}`),
+    proposeLinks: 'Weitere vorschlagen',
+    proposing: 'Suche …',
+    noProposals: 'Keine neue Verbindung gefunden',
+    linkConfirm: 'Stimmt',
+    linkReject: 'Verwerfen',
+    linkRemove: 'Verbindung entfernen',
+    linkQuestion: (a: string, b: string) => `/btw Wie hängen „${a}“ und „${b}“ zusammen?`,
+    test: 'Wissen testen',
+    roundOf: (at: number, total: number) => `${at} von ${total}`,
+    endRound: 'Runde beenden',
+    nothingToTest: 'Noch nichts zu testen – stell zuerst eine Frage in einem Zweig.',
+    coach: 'Lern-Coach',
+    closeCoach: 'Coach schließen',
+    resizeCoachColumn: 'Coach-Spalte anpassen',
+    coachHint: (questions: number, branches: number) => `Kennt deine ${questions} Fragen und ${branches} Ergebnisse, nicht das Paper.`,
+    chipUnsure: 'Wo war ich unsicher?',
+    chipPatterns: 'Welche Denkmuster lerne ich hier?',
+    chipTips: 'Wie lerne ich besser?',
+    answerFrom: (date: string) => `Antwort vom ${date}`,
+    askAgain: 'Neu fragen',
+    composerPlaceholder: 'Frag zu deinem Lernen …',
+    thinking: 'Denkt nach …',
+    coachFailed: (msg: string) => `Der Coach konnte nicht antworten: ${msg}`,
+    yourQuestions: 'Deine Fragen:',
+    noQuestions: 'keine',
+    quoteFrom: (text: string, date: string) => `„${text}“ (${date})`,
+    openBranch: 'Zweig öffnen',
+    quizNow: (n: number) => (n === 1 ? 'Jetzt 1 Zweig abfragen' : `Jetzt ${n} Zweige abfragen`),
+    yourQuestionFrom: (date: string) => `Deine Frage vom ${date}`,
+    fromYourQuestion: (date: string) => `Aus deiner Frage vom ${date}`,
+    answerPlaceholder: 'Deine Antwort …',
+    verdictRight: 'Im Kern richtig.',
+    verdictPartial: 'Die Hälfte.',
+    verdictWrong: 'Noch nicht.',
+    alsoSaid: (missing: string) => `Damals kam noch dazu: ${missing}`,
+    next: 'Weiter',
+    back: 'Zurück',
+    skip: 'Überspringen',
+    answerBackThen: 'Antwort damals',
+    thinkingPattern: 'Denkmuster',
+    receiptRight: 'Richtig · gemerkt',
+    receiptPattern: 'Denkmuster gemerkt',
+    dueToday: 'heute',
+    dueIn: (days: number) => (days === 1 ? '1 Tag' : `${days} Tage`),
+    reviewFailed: (msg: string) => `Vergleich nicht möglich: ${msg}`,
+    toChat: 'Zum Chat',
   },
   app: {
     newChatTitle: 'Neuer Chat',

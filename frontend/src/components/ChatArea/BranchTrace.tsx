@@ -16,6 +16,7 @@ import { ArrowRight, GitBranch, Loader2, MessageCircleQuestionMark } from 'lucid
 import { MathText, plainMathText } from '../MathText';
 import { useStrings } from '../../strings';
 import { TRACE_VISIBLE, type BranchTraceEntry } from '../../chat/branchTrace';
+import { overflowTip } from '../../overflowTip';
 
 interface Props {
   entries: BranchTraceEntry[];
@@ -89,7 +90,7 @@ export function BranchTrace({ entries, onOpen, flashChatId }: Props) {
             data-opening={openingId === entry.chatId ? 'true' : undefined}
             disabled={openingId !== null}
             onClick={() => open(entry.chatId)}
-            title={`${COMMAND[entry.origin]} · ${plainMathText(entry.title)} — ${S.traceOpenBranch}`}
+            {...overflowTip(plainMathText(entry.title))}
             style={
               flashChatId === entry.chatId
                 // Der Glow folgt dem Theme (Nutzerkorrektur 2026-08-09): das
@@ -126,7 +127,7 @@ export function BranchTrace({ entries, onOpen, flashChatId }: Props) {
             <span className="shrink-0 rounded border border-dashed border-gray-300 px-1 py-px font-mono text-[10px] font-semibold text-gray-600">
               {COMMAND[entry.origin]}
             </span>
-            <span className="truncate">
+            <span data-overflow-label="" className="truncate">
               <MathText text={entry.title} />
             </span>
             <ArrowRight

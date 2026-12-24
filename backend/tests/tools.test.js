@@ -53,6 +53,92 @@ function fakeDb(settings = {}) {
   };
 }
 
+// gemma4:12b writes its answer first and calls web_search afterwards (user
+// report 2026-11-20). The text of EVERY round is the answer — the old loop
+// kept only the last round's, so the answer the user had just read was
+// replaced by the footer when the done event arrived.
+describe('streamWithTools keeps the text of every round', () => {
+  const toolCallChunk = () => ({
+    choices: [{
+      delta: { tool_calls: [{ index: 0, id: 'tc1', type: 'function', function: { name: 'bogus_tool', arguments: '{}' } }] },
+      finish_reason: 'tool_calls',
+    }],
+  });
+
+  it('joins the text written before a tool call with the text after it', async () => {
+    const client = fakeClient([
+      [text('Antwort aus dem Paper.'), toolCallChunk()],
+      [text('Nachsatz nach der Suche.'), done()],
+    ]);
+    const streamed = [];
+    const final = await streamWithTools({
+      client, model: 'm', messages: [{ role: 'user', content: 'hi' }],
+      onText: (t) => streamed.push(t), onToolEvent: () => {},
+    });
+    expect(final).toBe('Antwort aus dem Paper.\n\nNachsatz nach der Suche.');
+    // What was streamed is what gets saved — nothing the user saw is dropped.
+    expect(streamed.join('')).toBe('Antwort aus dem Paper.Nachsatz nach der Suche.');
+  });
+
+  it('stores a plain answer unchanged when no tool was called', async () => {
+    const client = fakeClient([[text('Nur Text.'), done()]]);
+    const final = await streamWithTools({
+      client, model: 'm', messages: [{ role: 'user', content: 'hi' }], onText: () => {},
+    });
+    expect(final).toBe('Nur Text.');
+  });
+});
+
+// After a search the tool call and its results are appended behind the
+// caller's closing instructions. User report 2026-12-04: with "rewrite my
+// message like a native speaker" in Settings, the answer after a web search
+// put that block at the END and rewrote its own answer — the nearest text
+// before the answer was the search material, not the reminder. The loop now
+// appends the caller's reminder once more behind every batch of results.
+describe('streamWithTools keeps the closing reminder behind the tool results', () => {
+  const toolCallChunk = (id) => ({
+    choices: [{
+      delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name: 'bogus_tool', arguments: '{}' } }] },
+      finish_reason: 'tool_calls',
+    }],
+  });
+  const REMINDER = 'REMINDER — correct the question, not the results.';
+
+  it('appends the reminder as the last message of the round after a tool call', async () => {
+    const client = fakeClient([[toolCallChunk('tc1')], [text('Antwort.'), done()]]);
+    await streamWithTools({
+      client, model: 'm', messages: [{ role: 'user', content: 'Frage' }],
+      onText: () => {}, onToolEvent: () => {}, afterToolsReminder: REMINDER,
+    });
+    const second = client._create.mock.calls[1][0].messages;
+    expect(second.at(-1)).toEqual({ role: 'system', content: REMINDER });
+    expect(second.at(-2).role).toBe('tool');
+  });
+
+  it('carries exactly one copy through several tool rounds, always last', async () => {
+    const client = fakeClient([[toolCallChunk('tc1')], [toolCallChunk('tc2')], [text('Antwort.'), done()]]);
+    await streamWithTools({
+      client, model: 'm', messages: [{ role: 'user', content: 'Frage' }],
+      onText: () => {}, onToolEvent: () => {}, afterToolsReminder: REMINDER,
+    });
+    const third = client._create.mock.calls[2][0].messages;
+    expect(third.filter((m) => m.content === REMINDER)).toHaveLength(1);
+    expect(third.at(-1).content).toBe(REMINDER);
+    // The transcript stays well-formed: every tool result still follows its call.
+    expect(third.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'tool', 'system']);
+  });
+
+  it('adds nothing when the caller passes no reminder', async () => {
+    const client = fakeClient([[toolCallChunk('tc1')], [text('Antwort.'), done()]]);
+    await streamWithTools({
+      client, model: 'm', messages: [{ role: 'user', content: 'Frage' }],
+      onText: () => {}, onToolEvent: () => {},
+    });
+    const second = client._create.mock.calls[1][0].messages;
+    expect(second.at(-1).role).toBe('tool');
+  });
+});
+
 describe('availableTools', () => {
   it('offers web_search when a Tavily key is stored, without probing anything', async () => {
     const fetchImpl = jest.fn();
@@ -149,6 +235,9 @@ describe('the web_search implementation', () => {
     expect(JSON.parse(out)).toEqual({
       query: 'kv cache',
       results: [{ title: 'T', url: 'https://e.org/t', snippet: 'c' }],
+      // The model is told what to DO with the hits (2026-11-20): answer with
+      // them instead of treating the search as a footnote.
+      instruction: expect.stringMatching(/answer the user's question with these results/),
     });
   });
 

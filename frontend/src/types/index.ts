@@ -123,6 +123,21 @@ export const INTERRUPTED_MARKER = '*Interrupted*';
 // mit "Erneut versuchen"-Button (Pendant zu INTERRUPTED_MARKER).
 export const FAILED_MARKER = '*Failed*';
 
+// A word worth learning from a corrected question (ADR-0019): the entry as
+// one would look it up — noun with article, plural with article (or null),
+// and a short meaning in the other language.
+export interface CorrectionWord {
+  word: string;
+  plural: string | null;
+  meaning: string | null;
+}
+
+export interface QuestionCorrection {
+  original: string;
+  note: string | null;
+  words: CorrectionWord[];
+}
+
 export interface Message {
   id: string;
   chat_id: string;
@@ -137,6 +152,20 @@ export interface Message {
   // passage. Null on plain questions, on messages sent before the feature,
   // and on PDF quotes saved without a color (no highlight row exists then).
   quote_highlight_id?: string | null;
+  // Question correction (ADR-0019, design/mockup-german-correction.html
+  // §01 B2): `content` IS the corrected wording; this is the learning part
+  // rendered as the card under the bubble — what the user typed, one note,
+  // the new words. Null/absent on questions sent with the setting off, on
+  // questions that needed nothing, and on everything from before.
+  correction?: QuestionCorrection | null;
+  // Transient (not persisted): the backend is correcting this question
+  // right now (§02 A: correct first, then ask) — the ring under the
+  // optimistic bubble until `started` brings the corrected question.
+  correcting?: boolean;
+  // Transient (not persisted): the wording as typed, pinned by the stream
+  // handler when `started` brings the corrected question — the bubble plays
+  // the theme's swap from it once (components/ChatArea/correctionSwap.ts).
+  correctionFrom?: string;
   // Transient (not persisted): sources surfaced from a web_search tool call
   // during the streaming session this message was produced in. Populated by
   // the streaming client; lost on page reload.
@@ -556,6 +585,9 @@ export interface TreePdfHighlight {
   chatId: string | null;
   createdAt: string;
   updatedAt: string;
+  // The user's note on this mark (design/mockup-notes.html, 2026-11-20);
+  // null when none was written. One note per highlight.
+  note?: string | null;
 }
 
 export interface TreeChatHighlight {
@@ -571,6 +603,7 @@ export interface TreeChatHighlight {
   endOffset: number;
   createdAt: string;
   updatedAt: string;
+  note?: string | null;
 }
 
 // A mark in the tree's VIDEO — its transcript or its chapters. The third kind
@@ -588,6 +621,7 @@ export interface TreeVideoHighlight {
   childChatId: string | null;
   createdAt: string;
   updatedAt: string;
+  note?: string | null;
 }
 
 // A mark in the tree's HTML source — the fourth kind (ADR-0013). Same fields as
@@ -596,9 +630,48 @@ export interface TreeHtmlHighlight extends HtmlHighlight {
   kind: 'html';
   // = anchor.exact, so the drawer can print it like the other kinds.
   text: string;
+  note?: string | null;
 }
 
 export type TreeHighlight = TreePdfHighlight | TreeChatHighlight | TreeVideoHighlight | TreeHtmlHighlight;
+
+// Which highlight table a note hangs on. 'transcript' covers chapter marks
+// too — they live in the same table.
+export type NoteHighlightKind = 'pdf' | 'chat' | 'transcript' | 'html';
+
+// A note (design/mockup-notes.html, decisions 2026-11-20): text the user
+// wrote either on a highlight (one per highlight, written in the selection
+// popup) or freely in a chat with `/note`. A free note has no highlight and
+// remembers the last message of the chat at the time (anchorMessageId), so
+// the transcript can draw it where it was written — like a branch trace.
+export interface Note {
+  id: string;
+  chatId: string;
+  highlightKind: NoteHighlightKind | null;
+  highlightId: string | null;
+  anchorMessageId: string | null;
+  text: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// One row of the all-notes page (GET /api/notes): the note plus what it
+// hangs on, resolved by the backend so the page needs no second lookup.
+export interface NoteOverviewItem extends Note {
+  chatTitle: string;
+  rootChatId: string;
+  rootTitle: string;
+  rootKind: 'pdf' | 'video' | 'html' | 'chat';
+  color: HighlightColor | null;
+  // The highlighted passage; null on a free note.
+  quote: string | null;
+  location:
+    | { pageNumber: number }
+    | { messageId: string; startOffset: number; endOffset: number; chatTitle: string }
+    | { startSeconds: number | null; source: 'transcript' | 'chapter' }
+    | { section: string | null; anchor: HtmlAnchor }
+    | null;
+}
 
 // Eine Auswahl in einer Chat-Nachricht (vor dem Speichern) — von
 // MessageBubble beim Rechtsklick erfasst, von App an Popup/Composer gereicht.
@@ -745,6 +818,9 @@ export interface Settings {
   // Prompt; abschaltbar, ohne dass der Text verloren geht. Max. 2000 Zeichen.
   custom_instructions: string;
   custom_instructions_enabled: boolean;
+  // Question correction (ADR-0019): one switch in the Language tab; the
+  // correction follows the App language, there is no language of its own.
+  question_correction_enabled: boolean;
   // Web search (ADR-0012: Tavily is the only one). Same rule as the LLM keys —
   // the frontend learns THAT a key is stored, never which.
   tavily_api_key_set: boolean;
@@ -830,7 +906,7 @@ export interface UsageSummary {
   kindsToday: Record<string, Partial<Record<UsageKind, number>>>;
 }
 
-export type UsageKind = 'chat' | 'title' | 'btw' | 'explain' | 'passage_title';
+export type UsageKind = 'chat' | 'title' | 'btw' | 'explain' | 'passage_title' | 'coach';
 
 // Ein lokal installiertes Ollama-Modell, wie es der (vision-gefilterte)
 // Backend-Endpoint liefert. `canThink` steuert die Thinking-Zeile im Picker.
@@ -907,6 +983,7 @@ export interface SettingsUpdate {
   anthropic_api_key?: string;
   custom_instructions?: string;
   custom_instructions_enabled?: boolean;
+  question_correction_enabled?: boolean;
   // The web search key (W1, design/mockup-onboarding-flow.html §06). Stored
   // unvalidated — Tavily has no free "is this key good?" endpoint, so a wrong
   // key surfaces on first use instead of costing one of the 1000 monthly
@@ -1023,4 +1100,161 @@ export interface HtmlHighlight {
   section: string | null;
   createdAt: string;
   updatedAt?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Learning map (ADR-0020, design/mockup-learning-map.html): the Lern-Coach
+// conversation of a tree, the cross links between its branches, and the
+// review schedule of each branch.
+
+export type CoachKind = 'unsure' | 'patterns' | 'tips' | 'free';
+
+// One of the learner's own questions, cited by a coach card. The ids point at
+// the real message and chat, so a click can jump there.
+export interface CoachEvidence {
+  messageId: string;
+  chatId: string;
+  text: string;
+  date: string;
+}
+
+export interface CoachCard {
+  title: string;
+  sub?: string | null;
+  // Tips only: the one sentence of what to do next time.
+  action?: string | null;
+  chatId?: string | null;
+  evidence?: CoachEvidence[];
+  quote?: CoachEvidence | null;
+}
+
+export interface CoachAction {
+  kind: 'quiz' | 'branch' | 'note';
+  label?: string | null;
+  chatId?: string | null;
+}
+
+// The parsed content of an assistant row.
+export interface CoachAnswer {
+  intro?: string | null;
+  cards?: CoachCard[];
+  outro?: string | null;
+  actions?: CoachAction[];
+}
+
+export interface CoachMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  kind: CoachKind | null;
+  content: string | CoachAnswer;
+  created_at: string;
+}
+
+export type LinkState = 'confirmed' | 'rejected';
+
+export interface MapLink {
+  id: string;
+  root_chat_id: string;
+  a_chat_id: string;
+  b_chat_id: string;
+  label: string;
+  state: LinkState;
+  created_at: string;
+}
+
+// A link the model suggests — dashed on the map, nothing stored until the
+// reader confirms or rejects it.
+export interface LinkProposal {
+  aChatId: string;
+  bChatId: string;
+  label: string;
+  evidence?: string | null;
+}
+
+export type ReviewVerdict = 'right' | 'partial' | 'wrong';
+
+export interface ReviewRow {
+  chat_id: string;
+  due_at: string;
+  interval_days: number;
+  reviewed_at: string;
+  last_verdict: ReviewVerdict;
+}
+
+export interface CoachState {
+  messages: CoachMessage[];
+  links: MapLink[];
+  reviews: ReviewRow[];
+  // Branch ids due now, and the ids a round would walk (due ones, or the
+  // never-reviewed ones while nothing is due yet).
+  due: string[];
+  candidates: string[];
+}
+
+export interface ReviewQuestion {
+  messageId: string;
+  // The quiz question the card asks: model-made from the learner's question
+  // + answer back then (mockup §11 B); the learner's own words when the
+  // model could not answer (`generated: false`).
+  text: string;
+  original: string;
+  // The app's answer back then (clipped) — shown after a wrong answer.
+  answer?: string;
+  // One sentence on how to approach questions of this kind (2026-12-14).
+  pattern?: string;
+  date: string;
+  generated: boolean;
+}
+
+export interface ReviewResult {
+  verdict: ReviewVerdict;
+  covered: number;
+  total: number;
+  missing: string | null;
+  intervalDays: number;
+  // The claims of the answer back then, each with how today's answer fared.
+  claims: { id: string; text: string; status: 'covered' | 'missing' | 'contradicts' }[];
+}
+
+// ---------------------------------------------------------------------------
+// Bookmark (ADR-0022, design/mockup-resume.html): where the learner stopped
+// in a tree. One per tree; dragging the symbol again moves it. The anchor's
+// shape follows the surface it was dropped on.
+
+export type BookmarkKind = 'chat' | 'pdf' | 'html' | 'video';
+
+export type BookmarkAnchor =
+  // The line sits after this message; null = before the first one.
+  | { afterMessageId: string | null }
+  // y as a fraction of the page height, so zoom does not move the mark.
+  | { pageNumber: number; y: number }
+  | { anchor: HtmlAnchor }
+  | { startSeconds: number };
+
+export interface Bookmark {
+  id: string;
+  root_chat_id: string;
+  chat_id: string;
+  kind: BookmarkKind;
+  anchor: BookmarkAnchor;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+// The coach lines of the bookmark card, counted by the backend (never by
+// the model): the last day's questions and minutes, the last question, the
+// branches to test.
+export interface BookmarkOverview {
+  title: string;
+  lastDay: string | null;
+  questionsThatDay: number;
+  minutes: number;
+  lastQuestion: { chatId: string; messageId: string; text: string; branchTitle: string } | null;
+  // The branch "in your own words" quizzes; null when nothing was answered.
+  reviewChatId: string | null;
+  dueCount: number;
+  candidateCount: number;
+  /** The branches of the last session — what "Test knowledge" walks. */
+  candidateIds: string[];
 }

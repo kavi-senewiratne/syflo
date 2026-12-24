@@ -331,6 +331,25 @@ describe('useKeyboardNavigation', () => {
 
     expect(ringed()).toBeUndefined();
   });
+
+  // The note field reverts its draft on Escape; the capture listener used to
+  // blur it first, and the blur saved the emptied draft as a deletion
+  // (running app, 2026-11-21).
+  it('leaves Escape to a text field that declares it owns it', () => {
+    render(
+      <div>
+        <Harness />
+        <textarea aria-label="note" data-owns-escape="true" />
+      </div>,
+    );
+    const note = screen.getByLabelText('note');
+    note.focus();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    expect(document.activeElement).toBe(note);
+    expect(ringed()).toBeUndefined();
+  });
 });
 
 /**
@@ -480,5 +499,198 @@ describe('useKeyboardNavigation — the glow only announces the entry', () => {
     expect(ringed()).toBe('b2');
     // Never hidden in between: a display:none and back would restart the pulse.
     expect(overlay()?.dataset.visible).toBe('true');
+  });
+});
+
+/**
+ * A long answer is ONE item, and its window shows only its first screen. `↓`
+ * used to jump to the question stepper right away, so the rest of the answer
+ * was unreachable from the keyboard (user report with picture 2026-12-02).
+ * Now `↓` / `↑` page through the item and move on only once its far edge is
+ * in sight (mockup-keyboard-ring §02 A).
+ */
+describe('useKeyboardNavigation — paging through an item taller than its window', () => {
+  function LongHarness() {
+    useKeyboardNavigation({
+      escapeTaken: false,
+      modalOpen: false,
+      onActivate: () => {},
+      onToggleNode: () => {},
+      onReturnToComposer: () => {},
+    });
+    return (
+      <div data-focus-region="chat" data-testid="chat">
+        <div style={{ overflowY: 'auto' }} data-testid="list">
+          <div data-focus-item="m1" data-focus-active="true" data-testid="m1">A very long answer.</div>
+          <div data-focus-item="stepper" data-testid="stepper">2/2</div>
+        </div>
+        <textarea data-focus-item="composer" aria-label="composer" />
+      </div>
+    );
+  }
+
+  const rect = (top: number, height: number) =>
+    ({ top, bottom: top + height, left: 0, right: 300, width: 300, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+
+  // A 2000 px answer in a 500 px list, the stepper right under it and the
+  // composer under the list (jsdom gives every box 0×0 — and a composer at
+  // top 0 would be the row between the answer and the stepper).
+  function layOut(answerTop: number) {
+    screen.getByTestId('chat').getBoundingClientRect = () => rect(0, 600);
+    screen.getByTestId('list').getBoundingClientRect = () => rect(0, 500);
+    screen.getByTestId('m1').getBoundingClientRect = () => rect(answerTop, 2000);
+    screen.getByTestId('stepper').getBoundingClientRect = () => rect(answerTop + 2000, 40);
+    screen.getByLabelText('composer').getBoundingClientRect = () => rect(520, 60);
+  }
+
+  it('spends the arrow on a page of the item, and moves on once its end is in sight', () => {
+    const original = window.HTMLElement.prototype.scrollIntoView;
+    const scrolls: (ScrollIntoViewOptions | undefined)[] = [];
+    window.HTMLElement.prototype.scrollIntoView = function (arg?: boolean | ScrollIntoViewOptions) {
+      scrolls.push(arg as ScrollIntoViewOptions);
+    };
+    const { rerender } = render(<LongHarness />);
+    const scrollBy = vi.fn();
+    screen.getByTestId('list').scrollBy = scrollBy;
+    layOut(0);
+    screen.getByLabelText('composer').focus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ringed()).toBe('m1');
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    // 80 % of the 500 px window, not a move.
+    expect(scrollBy).toHaveBeenCalledWith({ top: 400 });
+    expect(ringed()).toBe('m1');
+
+    // The page was turned; a render in between (a streaming answer, a ticking
+    // clock) must not snap the item back to its first screen.
+    layOut(-400);
+    scrolls.length = 0;
+    rerender(<LongHarness />);
+    expect(scrolls).not.toContainEqual({ block: 'start' });
+
+    // The end is in sight: now the arrow moves the ring.
+    layOut(-1600);
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(scrollBy).toHaveBeenCalledTimes(1);
+    expect(ringed()).toBe('stepper');
+
+    window.HTMLElement.prototype.scrollIntoView = original;
+  });
+
+  it('lands on the END of a tall item it enters from below', () => {
+    const original = window.HTMLElement.prototype.scrollIntoView;
+    const scrolls: (ScrollIntoViewOptions | undefined)[] = [];
+    window.HTMLElement.prototype.scrollIntoView = function (arg?: boolean | ScrollIntoViewOptions) {
+      scrolls.push(arg as ScrollIntoViewOptions);
+    };
+    render(<LongHarness />);
+    screen.getByTestId('list').scrollBy = vi.fn();
+    // The stepper is on screen, the answer entirely above the window.
+    screen.getByTestId('chat').getBoundingClientRect = () => rect(0, 600);
+    screen.getByTestId('list').getBoundingClientRect = () => rect(0, 500);
+    screen.getByTestId('m1').getBoundingClientRect = () => rect(-2900, 2000);
+    screen.getByTestId('stepper').getBoundingClientRect = () => rect(100, 40);
+    screen.getByLabelText('composer').getBoundingClientRect = () => rect(520, 60);
+    screen.getByLabelText('composer').focus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // m1 → stepper (end already in sight)
+    expect(ringed()).toBe('stepper');
+
+    scrolls.length = 0;
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(ringed()).toBe('m1');
+    expect(scrolls).toContainEqual({ block: 'end' });
+    expect(scrolls).not.toContainEqual({ block: 'start' });
+
+    window.HTMLElement.prototype.scrollIntoView = original;
+  });
+});
+
+/**
+ * A long answer with a branch link inside it: the link is an item of its own
+ * and comes AFTER the answer in reading order. `↓` walks what is on the
+ * screen — the link when a page shows it, a page of the answer otherwise —
+ * and leaves past the link once the end is in sight, instead of pulling the
+ * ring back up to it (measured 1700 px in the running app, 2026-12-02).
+ */
+describe('useKeyboardNavigation — a nested item inside a tall one', () => {
+  function NestedHarness() {
+    useKeyboardNavigation({
+      escapeTaken: false,
+      modalOpen: false,
+      onActivate: () => {},
+      onToggleNode: () => {},
+      onReturnToComposer: () => {},
+    });
+    return (
+      <div data-focus-region="chat" data-testid="chat">
+        <div style={{ overflowY: 'auto' }} data-testid="list">
+          <div data-focus-item="m1" data-focus-active="true" data-testid="m1">
+            A very long answer with a <span data-focus-item="link" data-testid="link">branch link</span> in it.
+          </div>
+          <div data-focus-item="stepper" data-testid="stepper">2/2</div>
+        </div>
+        <textarea data-focus-item="composer" aria-label="composer" />
+      </div>
+    );
+  }
+
+  const rect = (top: number, height: number) =>
+    ({ top, bottom: top + height, left: 0, right: 300, width: 300, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+
+  // A 2000 px answer in a 500 px list, the link 1200 px into it.
+  function layOut(answerTop: number) {
+    screen.getByTestId('chat').getBoundingClientRect = () => rect(0, 600);
+    screen.getByTestId('list').getBoundingClientRect = () => rect(0, 500);
+    screen.getByTestId('m1').getBoundingClientRect = () => rect(answerTop, 2000);
+    screen.getByTestId('link').getBoundingClientRect = () => rect(answerTop + 1200, 40);
+    screen.getByTestId('stepper').getBoundingClientRect = () => rect(answerTop + 2000, 40);
+    screen.getByLabelText('composer').getBoundingClientRect = () => rect(520, 60);
+  }
+
+  it('stops on the link when a page shows it, then pages on and leaves past it', () => {
+    const original = window.HTMLElement.prototype.scrollIntoView;
+    const scrolls: (ScrollIntoViewOptions | undefined)[] = [];
+    window.HTMLElement.prototype.scrollIntoView = function (arg?: boolean | ScrollIntoViewOptions) {
+      scrolls.push(arg as ScrollIntoViewOptions);
+    };
+    render(<NestedHarness />);
+    const scrollBy = vi.fn();
+    screen.getByTestId('list').scrollBy = scrollBy;
+    layOut(0);
+    screen.getByLabelText('composer').focus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ringed()).toBe('m1');
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // link off screen: a page
+    expect(scrollBy).toHaveBeenCalledTimes(1);
+    layOut(-400);
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // still off screen: a page
+    expect(scrollBy).toHaveBeenCalledTimes(2);
+    layOut(-800);
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // link at 400: on the new page
+    expect(ringed()).toBe('link');
+    expect(scrollBy).toHaveBeenCalledTimes(2);
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // from the link: a page, ring back on the answer
+    expect(scrollBy).toHaveBeenCalledTimes(3);
+    expect(ringed()).toBe('m1');
+    layOut(-1200);
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // link at 0 was on screen before: not again
+    expect(scrollBy).toHaveBeenCalledTimes(4);
+    expect(ringed()).toBe('m1');
+    layOut(-1528);
+    fireEvent.keyDown(window, { key: 'ArrowDown' }); // end in sight: leave, past the link
+    expect(scrollBy).toHaveBeenCalledTimes(4);
+    expect(ringed()).toBe('stepper');
+
+    // Back up from the stepper: onto the answer's END, not the off-screen link.
+    scrolls.length = 0;
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(ringed()).toBe('m1');
+    expect(scrolls).toContainEqual({ block: 'end' });
+
+    window.HTMLElement.prototype.scrollIntoView = original;
   });
 });

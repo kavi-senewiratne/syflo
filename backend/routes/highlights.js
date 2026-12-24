@@ -236,6 +236,9 @@ module.exports = (db) => {
     if (!row) return res.status(404).json({ error: 'highlight not found' });
     // Deleting the text_range cascades to the highlight row via FK.
     db.prepare('DELETE FROM text_ranges WHERE id = ?').run(row.text_range_id);
+    // A note lives and dies with its highlight.
+    db.prepare("DELETE FROM notes WHERE highlight_kind = 'pdf' AND highlight_id = ?").run(hid);
+    db.prepare("DELETE FROM highlight_definitions WHERE highlight_kind = 'pdf' AND highlight_id = ?").run(hid);
     res.status(204).end();
   });
 

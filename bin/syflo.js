@@ -124,13 +124,18 @@ async function main() {
   // serves the built frontend same-origin (SYFLO_FRONTEND_DIR), and keeps its
   // data where backend/paths.js puts it — SYFLO_DATA_DIR is deliberately not
   // set here, so ~/.syflo stays the one place chats live.
+  // stdin is a pipe on purpose: closing it is how the backend is asked to
+  // shut down (see `shutdown` below and SYFLO_EXIT_ON_STDIN_END in
+  // backend/server.js). A kill would run no handler on Windows, and the
+  // Ollama the backend started (ADR-0014) would stay behind.
   const backend = spawn(plan.nodeBinary, [plan.backendEntry], {
     env: {
       ...process.env,
       PORT: String(plan.port),
       SYFLO_FRONTEND_DIR: plan.frontendDir,
+      SYFLO_EXIT_ON_STDIN_END: '1',
     },
-    stdio: 'inherit',
+    stdio: ['pipe', 'inherit', 'inherit'],
   });
 
   let shuttingDown = false;
@@ -142,7 +147,20 @@ async function main() {
   const shutdown = () => {
     shuttingDown = true;
     if (electron && !electron.killed) electron.kill();
-    if (!backend.killed) backend.kill();
+    // The backend is asked, not killed: on its way out it stops the Ollama it
+    // started. Closing its stdin is the request — it also reaches the backend
+    // when this process dies without saying goodbye. The kill is only for a
+    // backend that ignores the request; unref so it never keeps us alive.
+    if (backend.exitCode === null && !backend.killed) {
+      try {
+        backend.stdin.end();
+      } catch {
+        /* already closed */
+      }
+      setTimeout(() => {
+        if (backend.exitCode === null && !backend.killed) backend.kill();
+      }, 3000).unref();
+    }
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

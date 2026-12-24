@@ -23,6 +23,8 @@ vi.mock('../api', () => ({
   StreamFailedError: class StreamFailedError extends Error {},
   api: {
     getTree: vi.fn(),
+    listAllNotes: vi.fn().mockResolvedValue([]),
+    listChatNotes: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn(),
     warmupChat: vi.fn().mockResolvedValue(undefined),
     getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -42,6 +44,8 @@ vi.mock('../api', () => ({
     sendMessageStream: vi.fn(),
     regenerateMessage: vi.fn(),
     explainWord: vi.fn(),
+    getHighlightDefinition: vi.fn(),
+    saveHighlightDefinition: vi.fn(),
     listHighlights: vi.fn(),
     listMessageHighlights: vi.fn(),
     createMessageHighlight: vi.fn(),

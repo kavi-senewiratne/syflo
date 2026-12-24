@@ -127,6 +127,9 @@ module.exports = (db) => {
   router.delete('/:id', (req, res) => {
     const info = db.prepare('DELETE FROM html_highlights WHERE id = ?').run(req.params.id);
     if (info.changes === 0) return res.status(404).json({ error: 'highlight not found' });
+    // A note lives and dies with its highlight.
+    db.prepare("DELETE FROM notes WHERE highlight_kind = 'html' AND highlight_id = ?").run(req.params.id);
+    db.prepare("DELETE FROM highlight_definitions WHERE highlight_kind = 'html' AND highlight_id = ?").run(req.params.id);
     res.status(204).end();
   });
 

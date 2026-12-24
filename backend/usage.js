@@ -25,7 +25,12 @@ const crypto = require('crypto');
 // own kind rather than hiding inside 'chat', because it fires EAGERLY on branch
 // warm-up — a request spent before the user asked anything — and that is
 // exactly what the breakdown on the quota card is there to reveal.
-const USAGE_KINDS = ['chat', 'title', 'btw', 'explain', 'passage_title', 'summary'];
+// 'correction' is the question correction (ADR-0019): one extra call before
+// every answer while the setting is on — it must show up on the meter as
+// its own line, or the chat count would read as double.
+// 'coach' is the learning map (ADR-0020): coach answers, link proposals and
+// review judging all spend the same quota as an answer.
+const USAGE_KINDS = ['chat', 'title', 'btw', 'explain', 'passage_title', 'summary', 'correction', 'coach'];
 
 /**
  * How a call ended:

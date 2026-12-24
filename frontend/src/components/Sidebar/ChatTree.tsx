@@ -154,7 +154,12 @@ function TreeNode({ chat, activeChatId, renamingId, onSelect, onContextMenu, onR
           it: the elbow reaches 6px past the row's left edge and drew a line
           straight into the selected (or hovered) pill. Stacked this way the
           line simply ends at the pill instead (user report 2026-08-01) —
-          rows without a background still show the full elbow as before. */}
+          rows without a background still show the full elbow as before.
+          That z-[1] also makes the row a stacking context, so the Kurzinfo
+          bubble (::after, z-60) stays inside it — and the child rows below,
+          later siblings with the same z-[1], painted straight over the
+          parent's full-title bubble (user report 2026-11-20). hover:z-10
+          lifts the hovered row above its siblings while the bubble is up. */}
       <div
         // One keyboard item per chat row (ADR-0011). The ring is painted by
         // useKeyboardNavigation; the blue pill below still means "open chat".
@@ -166,7 +171,7 @@ function TreeNode({ chat, activeChatId, renamingId, onSelect, onContextMenu, onR
         // Tells the keyboard whether ← still has a node to collapse here,
         // before the key overflows into the region to the left.
         data-focus-expanded={hasChildren ? String(expanded) : undefined}
-        className={`relative z-[1] flex items-center gap-2 px-2.5 py-1.5 mb-0.5 rounded-md cursor-pointer transition-colors text-sm ${
+        className={`relative z-[1] hover:z-10 flex items-center gap-2 px-2.5 py-1.5 mb-0.5 rounded-md cursor-pointer transition-colors text-sm ${
           isActive
             // The active row deepens one step instead of turning gray, so it
             // still reads as "the open chat" while its menu is up.

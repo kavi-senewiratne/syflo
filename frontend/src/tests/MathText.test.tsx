@@ -64,4 +64,15 @@ describe('clipMathText', () => {
     expect((clipped.match(/\$/g) || []).length % 2).toBe(0);
     expect(clipped).toBe('prefix…');
   });
+
+  it('treats $$ as one delimiter — a cut display span is backed off, not left dangling', () => {
+    const text = 'prefix ' + '$$\\sup_{u \\in U} \\nabla h(x)^\\top f_c(x, u) \\geq 0$$' + ' suffix';
+    expect(clipMathText(text, 20)).toBe('prefix…');
+  });
+
+  it('keeps a quote that IS one long display formula renderable (popup header, 2026-11-20)', () => {
+    const formula = '$$\\text{s.t. } \\hat{x}_k \\notin \\hat{F}, \\quad \\hat{x}_H \\in \\hat{\\Omega}$$';
+    expect(clipMathText(formula, 20)).toBe(formula);
+    expect(clipMathText(formula + ' und mehr Text dahinter', 20)).toBe(formula + '…');
+  });
 });

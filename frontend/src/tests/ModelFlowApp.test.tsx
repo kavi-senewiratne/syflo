@@ -65,6 +65,8 @@ vi.mock('../api', () => ({
   },
   api: {
     getTree: vi.fn(),
+    listAllNotes: vi.fn().mockResolvedValue([]),
+    listChatNotes: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn(),
     warmupChat: vi.fn().mockResolvedValue(undefined),
     getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -86,6 +88,8 @@ vi.mock('../api', () => ({
     regenerateMessage: vi.fn(),
     continueMessage: vi.fn(),
     explainWord: vi.fn(),
+    getHighlightDefinition: vi.fn(),
+    saveHighlightDefinition: vi.fn(),
     listHighlights: vi.fn().mockResolvedValue([]),
     listMessageHighlights: vi.fn().mockResolvedValue([]),
     createMessageHighlight: vi.fn(),
@@ -476,6 +480,7 @@ describe('App — picking a model via the card\'s "Modell wechseln" auto-retries
     anthropic_api_key_set: false,
     custom_instructions: '',
     custom_instructions_enabled: false,
+    question_correction_enabled: false,
     tavily_api_key_set: false,
   };
   const failedUser: Message = {

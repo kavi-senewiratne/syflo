@@ -13,6 +13,7 @@
 
 import type { ReactNode } from 'react';
 import katex from 'katex';
+import { KATEX_OPTIONS } from '../markdown/katexOptions';
 import 'katex/dist/katex.min.css';
 
 // $$…$$ before $…$ so an inner `$` never splits a display span; unbalanced
@@ -46,13 +47,25 @@ export function plainMathText(text: string): string {
 export function clipMathText(text: string, max: number): string {
   if (text.length <= max) return text;
   let cut = text.slice(0, max);
-  if ((cut.match(/\$/g) || []).length % 2 === 1) {
-    const idx = cut.lastIndexOf('$');
-    // Backing off to before the dangling `$` empties the cut when the
-    // whole string is one long `$…$` span starting at index 0 — drop the
-    // lone delimiter instead of the entire text (same bug class as
-    // messages.js's capTitleChars, user report 2026-07-31).
-    cut = idx > 0 ? cut.slice(0, idx) : cut.replace(/\$/g, '');
+  // Delimiters are tokens, `$$` as one: counting bare `$` characters read a
+  // cut `$$\text{s.t.}…` as balanced (two dollars) and the popup showed the
+  // raw TeX of a display formula (user report 2026-11-20, highlight on a
+  // `$$` block).
+  const tokens = Array.from(cut.matchAll(/\$\$|\$/g));
+  if (tokens.length % 2 === 1) {
+    const idx = tokens[tokens.length - 1].index ?? 0;
+    if (idx > 0) {
+      cut = cut.slice(0, idx);
+    } else {
+      // The whole string opens with one long span — backing off would empty
+      // the cut. Keep that first span intact instead (its closer sits past
+      // `max`); the caller's single-line fade mask clips it visually.
+      const open = tokens[0][0];
+      const close = text.indexOf(open, open.length);
+      if (close < 0) return cut.replace(/\$\$?/g, '') + '…';
+      const span = text.slice(0, close + open.length);
+      return span.length < text.length ? span + '…' : span;
+    }
   }
   return cut.trimEnd() + '…';
 }
@@ -76,11 +89,7 @@ export function MathText({ text }: { text: string }) {
     const tex = (m[1] ?? m[2] ?? '').trim();
     let html: string | null = null;
     try {
-      html = katex.renderToString(tex, {
-        throwOnError: false,
-        strict: 'ignore',
-        displayMode: false,
-      });
+      html = katex.renderToString(tex, { ...KATEX_OPTIONS, displayMode: false });
     } catch {
       html = null; // unrecoverable parse error — keep the raw text
     }

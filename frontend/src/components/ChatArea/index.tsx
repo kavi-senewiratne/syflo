@@ -5,8 +5,8 @@
  * input field, the send button, and the microphone button for voice dictation.
  */
 
-import { Fragment, useState, useRef, useEffect, useImperativeHandle, useMemo } from 'react';
-import { AlertCircle, Cpu, Eye, EyeOff, Loader2, Mic, MicOff, MessageCircleQuestionMark, Plus, ArrowUp, Check, ChevronDown, ChevronRight, CornerDownRight, KeyRound, GitBranch, Highlighter, Image as ImageIcon, ImagePlus, FileText, Globe, BookOpen, MessageSquareQuote, MessageSquarePlus, RotateCcw, Square, TvMinimalPlay, X, Zap } from 'lucide-react';
+import { Fragment, useState, useRef, useEffect, useLayoutEffect, useImperativeHandle, useMemo } from 'react';
+import { AlertCircle, Cpu, Eye, EyeOff, Loader2, Mic, MicOff, MessageCircleQuestionMark, Plus, ArrowUp, Check, ChevronDown, ChevronRight, CornerDownRight, KeyRound, GitBranch, Highlighter, Image as ImageIcon, ImagePlus, FileText, Globe, BookOpen, MessageSquareQuote, MessageSquarePlus, RotateCcw, Square, StickyNote, TvMinimalPlay, X, Zap } from 'lucide-react';
 import { MessageBubble } from './MessageBubble';
 import type { HtmlFreezeInfo } from './HtmlFreezeCard';
 import { CARD_ACTION_BTN } from './cardActionButton';
@@ -25,8 +25,18 @@ import { isOverlayOpen } from '../../overlay';
 import { rangeFromOffsets } from '../../chat/highlightAnchors';
 import { deriveQuestions, currentQuestionIndex } from '../../chat/questionNav';
 import { groupBranchTraces } from '../../chat/branchTrace';
+import { groupNoteLines } from '../../chat/noteLines';
+import { NoteLine } from './NoteLine';
+import { BookmarkLine } from './BookmarkLine';
+import { BookmarkSource } from '../BookmarkSource';
+import { registerDropZone, nearestGap, type DropSpot } from '../../bookmark/dropZones';
+import type { Bookmark } from '../../types';
+import type { Note } from '../../types';
 import { orderMessages } from '../../chat/messageOrder';
-import { QuestionNavButton, QuestionStepper } from './QuestionNav';
+import { QuestionStepper } from './QuestionNav';
+import { prefersReducedMotion } from '../../jumpThread';
+import { overflowTip, overflowTipFromText } from '../../overflowTip';
+import { ProgressEdgeBar } from '../ProgressEdgeBar';
 
 interface Props {
   chat: ChatDetail | null;
@@ -50,6 +60,10 @@ interface Props {
   ) => Promise<void>;
   onWordRightClick: (popup: WordPopup) => void;
   onSelectChat: (id: string) => void;
+  // Click on a branch-word link in a bubble: opens that branch AND tells it
+  // which message was the door (chat/branchEntry.ts). Without it the link
+  // falls back to a plain onSelectChat.
+  onBranchWordClick?: (chatId: string, from: { chatId: string; messageId: string }) => void;
   // "Upload file" im Plus-Menü: bindet ein PDF an den Chat tree (ein PDF pro
   // Tree, ADR-0002). Ohne Handler wird der Menüeintrag nicht angeboten.
   onUploadPdf?: (file: File) => void | Promise<void>;
@@ -69,6 +83,8 @@ interface Props {
   // Chat-Text-Highlights dieses Chats — MessageBubble malt die zur jeweiligen
   // Nachricht gehörenden (mockup-chat-highlights-ask-in-chat.html).
   chatHighlights?: MessageHighlight[];
+  // Highlights that carry a note — the bubble draws their edge.
+  notedHighlightIds?: Set<string>;
   // Rechtsklick mit Auswahl in einer Bubble → Popup mit Farbreihe + Ask in chat.
   onChatSelection?: (sel: ChatSelection, context: string, x: number, y: number) => void;
   // Rechtsklick auf ein bestehendes Chat-Highlight → Recolor/Delete-Menü.
@@ -80,7 +96,14 @@ interface Props {
   // Klick auf den "Branched from"-Link: springt punktgenau zur Quelle des
   // Branches (Highlight im Elternchat bzw. im PDF). Ohne Handler fällt der
   // Link auf onSelectChat(parent_id) zurück.
-  onBranchedFromClick?: () => void;
+  /** `anchor` is the clicked quote — the thread to the source starts there (jumpThread.ts). */
+  onBranchedFromClick?: (anchor?: HTMLElement) => void;
+  // Free notes of this chat (design/mockup-notes.html §01b): drawn between
+  // the bubbles; `/note` adds one, a click on a line edits it.
+  notes?: Note[];
+  onAddNote?: (text: string, anchorMessageId: string | null) => void | Promise<void>;
+  onUpdateNote?: (id: string, text: string) => void | Promise<void>;
+  onDeleteNote?: (id: string) => void | Promise<void>;
   // Titel des Elternchats — für den Rückweg-Link eines Zweigs OHNE Zitat
   // (`/branch`, mockup-branch-trace.html §07). Fehlt er, trägt der Link
   // stattdessen das generische "Branch aus".
@@ -107,7 +130,11 @@ interface Props {
   // Zweig — ohne Auswahl, also ohne Elternzitat. ChatArea entscheidet nichts
   // über den Zweig selbst, es meldet nur Thema und gewähltes Elternteil nach
   // oben. Ohne Handler bleibt /branch normaler Text.
-  onOpenTopicBranch?: (topic: string, parentId: string) => void;
+  // attachments: what the composer held when the command was sent — the
+  // branch's first question carries them like any other question would
+  // (user report 2026-12-11: a pasted screenshot stayed in the composer and
+  // the branch question went out without it).
+  onOpenTopicBranch?: (topic: string, parentId: string, attachments?: LocalAttachment[]) => void | Promise<void>;
   // Die wählbaren Eltern für /branch — der Baum des aktiven Chats in
   // Anzeigereihenfolge. Ohne Liste bleibt der aktuelle Chat das einzige Ziel.
   branchTargets?: BranchTarget[];
@@ -141,6 +168,10 @@ interface Props {
   // Retry-Button der '*Failed*'-Fehlerzeile (MessageBubble reicht die
   // Nachricht hoch; App entscheidet zwischen Neu-Senden und Regenerate).
   onRetryMessage?: (message: Message) => void;
+  // "Ask differently" (design/mockup-ask-again.html, 2026-11-20): the chat's
+  // last question gets new wording, the old pair is replaced. App rewrites
+  // the question and streams the new answer in place.
+  onReaskMessage?: (message: Message, content: string) => void;
   // W2 (§06): a Tavily key handed over from the card under an answer the model
   // could not look up. Passed straight through to MessageBubble.
   onSaveSearchKey?: (key: string, message: Message) => Promise<void> | void;
@@ -215,6 +246,23 @@ interface Props {
   // Nur für Tests: ersetzt den AudioWorklet-Recorder des Diktats durch einen
   // Fake (durchgereicht an useVoiceInput, gleiches Muster wie dort).
   voiceRecorderFactory?: Parameters<typeof useVoiceInput>[0]['recorderFactory'];
+  // Bookmark (ADR-0022, mockup-resume.html): the tree's one bookmark (any
+  // surface — the head symbol is filled for all of them, the line is drawn
+  // only for a chat bookmark of THIS chat), the drop from the head symbol,
+  // the note, and the owner's card. `bookmarkEditTick` opens the pill's field
+  // (right after a drop here); `bookmarkArriveTick` plays the arrival film:
+  // top first, roll to the line, flash, then the card glides in.
+  bookmark?: Bookmark | null;
+  onDropBookmark?: (spot: DropSpot) => void;
+  /** False while a source pane shows the tree's ONE symbol (user, 2026-12-11:
+      "1 ist genug — in der Hauptansicht, nicht im Chat"); the drop zones stay. */
+  bookmarkSourceInHead?: boolean;
+  onJumpToBookmark?: () => void;
+  bookmarkEditTick?: number;
+  bookmarkArriveTick?: number;
+  /** Bumped when the card folds (chevron, Save, Escape): only the symbol stays. */
+  bookmarkCloseTick?: number;
+  bookmarkCard?: React.ReactNode;
   ref?: React.Ref<ChatAreaHandle>;
 }
 
@@ -234,6 +282,8 @@ export interface ChatAreaHandle {
   // and carries the character; Enter on a bubble takes it whole.
   focusComposer: (text?: string) => void;
   selectWholeMessage: (messageId: string) => void;
+  // The bookmark line of this chat: roll it to the center and flash it.
+  scrollToBookmark: () => void;
 }
 
 // Dauer des Aufglühens nach einem Sprung. MUSS zu den Flash-Animationen in
@@ -285,7 +335,7 @@ interface SlashCommand {
 function renderComposerHighlight(text: string): React.ReactNode {
   // Beide reinen Trigger werden im Composer blau markiert, damit sichtbar
   // ist, dass die Zeile kein Chat-Inhalt mehr ist.
-  const match = text.match(/^\/(feedback|btw|branch)(?=\s|$)/i);
+  const match = text.match(/^\/(feedback|btw|branch|note)(?=\s|$)/i);
   const rest = (match ? text.slice(match[0].length) : text) + (text.endsWith('\n') ? TRAILING_NEWLINE_FILLER : '');
   if (!match) return rest;
   return (
@@ -296,9 +346,10 @@ function renderComposerHighlight(text: string): React.ReactNode {
   );
 }
 
-export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, streaming, onSendMessage, onWordRightClick, onSelectChat, onUploadPdf, onOpenPaperSearch, onOpenYouTubeSearch, onOpenWebpage, htmlFreeze, chatHighlights, onChatSelection, onHighlightContextMenu, pendingSelection, onBranchedFromClick, parentTitle, onQuoteClick, composerQuote, onClearComposerQuote, onOpenFeedback, onAskAside, onOpenTopicBranch, branchTargets, aside, onDismissAside, onKeepAside, onBranchAside, onToggleHighlights, highlightsOpen, highlightsDrawer, modelPicker, onStopStreaming, streamingMessageIds, onRetryMessage, onContinueMessage, firstRun = false, onOpenSetup, modelLabels, onRetryLocalModel, hasLocalModel, billingUrl, billingUrls, onOpenModelPicker, settingsChangedAt, onOpenSettings, providerLabels, localModelName, cloudFallback, onRetryCloudModel, freeFallback, onRetryFreeModel, onResendUnanswered, freeProviderOffer, onAddFreeProvider, visionGate, onSwitchVisionModel, onOpenSettingsForProvider, voiceRecorderFactory, onSaveSearchKey, searchKeyStored, ref }: Props) {
+export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, streaming, onSendMessage, onWordRightClick, onSelectChat, onBranchWordClick, onUploadPdf, onOpenPaperSearch, onOpenYouTubeSearch, onOpenWebpage, htmlFreeze, chatHighlights, notedHighlightIds, onChatSelection, onHighlightContextMenu, pendingSelection, onBranchedFromClick, parentTitle, onQuoteClick, composerQuote, onClearComposerQuote, onOpenFeedback, onAskAside, onOpenTopicBranch, notes, onAddNote, onUpdateNote, onDeleteNote, branchTargets, aside, onDismissAside, onKeepAside, onBranchAside, onToggleHighlights, highlightsOpen, highlightsDrawer, modelPicker, onStopStreaming, streamingMessageIds, onRetryMessage, onReaskMessage, onContinueMessage, firstRun = false, onOpenSetup, modelLabels, onRetryLocalModel, hasLocalModel, billingUrl, billingUrls, onOpenModelPicker, settingsChangedAt, onOpenSettings, providerLabels, localModelName, cloudFallback, onRetryCloudModel, freeFallback, onRetryFreeModel, onResendUnanswered, freeProviderOffer, onAddFreeProvider, visionGate, onSwitchVisionModel, onOpenSettingsForProvider, voiceRecorderFactory, onSaveSearchKey, searchKeyStored, bookmark, onDropBookmark, bookmarkSourceInHead = true, onJumpToBookmark, bookmarkEditTick = 0, bookmarkArriveTick = 0, bookmarkCloseTick = 0, bookmarkCard, ref }: Props) {
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
   const S = useStrings().chatArea;
+  const QS = useStrings().questionNav;
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
@@ -340,6 +391,13 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
         icon: <GitBranch size={16} className="text-blue-600 shrink-0" />,
         fills: '/branch ',
       } : null,
+      onAddNote ? {
+        key: 'note',
+        label: '/note',
+        desc: S.noteCommandDesc,
+        icon: <StickyNote size={16} className="text-blue-600 shrink-0" />,
+        fills: '/note ',
+      } : null,
       onOpenFeedback ? {
         key: 'feedback',
         label: '/feedback',
@@ -352,7 +410,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     // im Typ und der Produktions-Build bricht ab, obwohl `tsc --noEmit`
     // durchläuft (gemerkt beim ersten echten Build 2026-08-09).
     return all.filter((c): c is SlashCommand => c !== null && c.label.startsWith(typed));
-  }, [input, onAskAside, onOpenFeedback, onOpenTopicBranch, S]);
+  }, [input, onAskAside, onOpenFeedback, onOpenTopicBranch, onAddNote, S]);
 
 
   // /branch-Modus (design/mockup-branch-command.html §01): der Composer tippt
@@ -440,6 +498,10 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   // Enter fiel mit laufender Transkription zusammen → Senden vormerken,
   // sobald das Transkript im Eingabefeld gelandet ist (Effekt unten).
   const pendingSendRef = useRef(false);
+  // Spiegel des Refs fürs Rendern: der Senden-Knopf zeigt den Ring, solange
+  // ein Senden auf das Transkript wartet (TASTE: jede Lücke zwischen Klick
+  // und Wirkung zeigt der Knopf selbst).
+  const [sendQueued, setSendQueued] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const chatColumnClass = 'shrink-0 px-6 sm:px-8';
@@ -594,6 +656,15 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     setPinned(true);
   }, [chat?.id]);
 
+  // "Ask differently": the question whose bubble is open as a field right
+  // now (mockup-ask-again §02 A). Owned here, not in the bubble, so the rest
+  // of the transcript can dim while the draft is open. A chat switch drops
+  // the draft — it belongs to the bubble it was opened on.
+  const [reaskId, setReaskId] = useState<string | null>(null);
+  useEffect(() => {
+    setReaskId(null);
+  }, [chat?.id]);
+
   // Antworten laufen pro Chat im Hintergrund weiter (App verwaltet die
   // Streams). `sending` gehört zum Chat, in dem gesendet wurde — beim
   // Wechsel zurücksetzen, damit der Composer anderer Chats nicht blockiert;
@@ -601,6 +672,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   useEffect(() => {
     setSending(false);
     pendingSendRef.current = false;
+    setSendQueued(false);
   }, [chat?.id]);
 
   const scrollToBottom = () => {
@@ -627,6 +699,8 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   // two lines again — forever, for every text whose length falls in that
   // ~130 px window. The trigger must not depend on its own effect.
   const controlsReserveRef = useRef(0);
+  // Timer that ends the "box first, then text" fade of a big growth step.
+  const textFadeTimerRef = useRef(0);
 
   // Expand the textarea vertically as the user types, capped at 144px.
   const autosizeTextarea = () => {
@@ -642,6 +716,13 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
       controlsReserveRef.current = Math.max(0, row.clientWidth - textBlock.clientWidth);
     }
 
+    // Smooth growth (user report 2026-12-06: a pasted block made the field
+    // jump). The height is animated by CSS, but `auto` cannot be animated and
+    // snaps — so the measurement runs with the transition switched off, the
+    // box is put back to the height it shows right now (mid-animation
+    // included), and only the final assignment below animates from there.
+    const shownHeight = ta.getBoundingClientRect().height;
+    ta.style.transition = 'none';
     ta.style.height = 'auto';
 
     // Measure at the single-row width whatever the current state is. When the
@@ -666,17 +747,61 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
 
     const grown = Math.min(Math.max(ta.scrollHeight, 44), 144);
     const h = `${grown}px`;
+    if (shownHeight > 0 && Math.abs(shownHeight - grown) > 0.5) {
+      ta.style.height = `${shownHeight}px`;
+      void ta.offsetHeight; // commit the start height before the transition is back on
+    }
+    ta.style.transition = '';
     ta.style.height = h;
-    // Highlight-Overlay bekommt exakt dieselbe Höhe — beide Layer scrollen
-    // sonst unabhängig voneinander aus dem Deckungsgleichen.
-    if (highlightRef.current) highlightRef.current.style.height = h;
+    // Pin the text while the box grows. Chrome keeps the caret in view at the
+    // CURRENT (small) height and then lets scrollTop fall frame by frame as
+    // the box gets taller (max = scrollHeight − height), so a pasted block
+    // slid upwards under the growing field (filmed 2026-12-06: scrollTop
+    // 350 → 260 over the animation, the overlay already at 260). Clamping to
+    // the final height now gives the end state at once: the text stands
+    // still and the box reveals it.
+    ta.scrollTop = Math.min(ta.scrollTop, Math.max(0, ta.scrollHeight - grown));
+    // Highlight-Overlay bekommt exakt dieselbe Höhe und Scroll-Position —
+    // beide Layer scrollen sonst unabhängig voneinander aus dem Deckungsgleichen.
+    if (highlightRef.current) {
+      highlightRef.current.style.height = h;
+      highlightRef.current.scrollTop = ta.scrollTop;
+      // A big step (paste, dictation: more than one line at once) shows the
+      // box first and the text after it. With both in one frame the text was
+      // "already there" while the field still caught up (user, 2026-12-06:
+      // "Eingabefeld sollte schneller wachsen als Text"). The overlay is the
+      // only visible text, so it is hidden for the box's 100 ms and fades in
+      // right after. Typing that wraps one line keeps the plain growth.
+      const reduceMotion = typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (shownHeight > 0 && grown - shownHeight > 30 && !reduceMotion) {
+        const ov = highlightRef.current;
+        window.clearTimeout(textFadeTimerRef.current);
+        ov.style.transition = 'none';
+        ov.style.opacity = '0';
+        void ov.offsetHeight; // commit the hidden state before the fade starts
+        ov.style.transition = 'opacity 120ms ease-out 100ms';
+        ov.style.opacity = '1';
+        textFadeTimerRef.current = window.setTimeout(() => {
+          ov.style.transition = '';
+          ov.style.opacity = '';
+        }, 240);
+      }
+    }
     if (needsTwoLines !== null) setComposerMultiline(needsTwoLines);
   };
   // Also after the wrap itself: the textarea is a different width then, so its
   // height has to be taken again. Safe as a dependency only because the
   // measurement above no longer depends on the current width — otherwise this
   // is exactly the line that would spin.
-  useEffect(autosizeTextarea, [input, composerMultiline]);
+  //
+  // A LAYOUT effect: a plain effect ran after paint, so the keystroke that
+  // crosses onto a second line painted three different composers in a row —
+  // the old height with the text clipped, then the 88 px textarea stretched
+  // over the full row, then the settled two-row layout (user report
+  // 2026-11-21: "es schüttelt ein bisschen"). Measuring before paint lets
+  // the re-render triggered here land in the same frame.
+  useLayoutEffect(autosizeTextarea, [input, composerMultiline]);
   // Scroll-Sync: sobald die textarea intern scrollt (Inhalt > 144px-Deckel),
   // muss der Highlight-Layer im selben Moment mitscrollen.
   const syncHighlightScroll = () => {
@@ -721,14 +846,23 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
       onOpenSetup?.();
       return;
     }
-    // Während der Aufnahme nicht senden — User muss erst stoppen, damit das
-    // Transkript fertig ans Eingabefeld angehängt wird.
-    if (isListening) return;
+    // Senden während der Aufnahme = Diktat beenden und abschicken, sobald das
+    // Transkript im Feld steht (Nutzerwunsch 2026-11-20: Diktieren, sprechen,
+    // Senden — ohne zweiten Klick aufs Mikrofon). stopListening setzt
+    // isListening=false und isTranscribing=true im selben Batch, der Effekt
+    // unten feuert erst, wenn das Flag wieder fällt.
+    if (isListening) {
+      pendingSendRef.current = true;
+      setSendQueued(true);
+      stopListening();
+      return;
+    }
     // Whisper arbeitet noch: Enter direkt nach dem Loslassen der Leertaste
     // soll nicht ins Leere laufen — Senden vormerken, der Effekt unten
     // schickt die Nachricht ab, sobald das Transkript im Eingabefeld steht.
     if (isTranscribing) {
       pendingSendRef.current = true;
+      setSendQueued(true);
       return;
     }
     const text = input.trim();
@@ -761,9 +895,30 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     if (branchMatch && onOpenTopicBranch && chat) {
       const topic = branchMatch[1]?.trim() ?? '';
       if (!topic) return;
+      // The attachments travel with the topic — the branch's first question is
+      // a question like any other. The composer is cleared like on a normal
+      // send; if the branch cannot be opened, the chips come back so nothing
+      // the user attached is lost silently.
+      const branchAttachments = attachments;
+      setInput('');
+      setAttachments([]);
+      setMentionQuery(null);
+      Promise.resolve(onOpenTopicBranch(topic, branchTargetId ?? chat.id, branchAttachments)).catch(() => {
+        setAttachments(prev => [...branchAttachments, ...prev]);
+      });
+      return;
+    }
+    // /note (design/mockup-notes.html §01b): the text becomes a note on this
+    // chat, anchored after the last message — never sent to the model. A
+    // bare "/note" is a half-typed command and does nothing.
+    const noteMatch = text.match(/^\/note(?:\s+([\s\S]*))?$/);
+    if (noteMatch && onAddNote && chat) {
+      const noteText = noteMatch[1]?.trim() ?? '';
+      if (!noteText) return;
       setInput('');
       setMentionQuery(null);
-      onOpenTopicBranch(topic, branchTargetId ?? chat.id);
+      const ordered = orderMessages(chat.messages);
+      void onAddNote(noteText, ordered.length ? ordered[ordered.length - 1].id : null);
       return;
     }
     if ((!text && attachments.length === 0) || sending || !chat) return;
@@ -800,6 +955,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   useEffect(() => {
     if (!isTranscribing && pendingSendRef.current) {
       pendingSendRef.current = false;
+      setSendQueued(false);
       void handleSend();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -924,6 +1080,11 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      // The focus ring (ADR-0011) handles its Enter in the capture phase and
+      // prevents default: it has just pressed a button, and nothing is
+      // focused. Sending on the same keystroke made the suggestion pill fill
+      // the field AND send it (found with Playwright, 2026-12-11).
+      if (e.defaultPrevented) return;
       const a = document.activeElement;
       if (a instanceof HTMLElement) {
         const tag = a.tagName;
@@ -1074,6 +1235,19 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     addFiles(Array.from(e.dataTransfer.files).filter(isAcceptedDropFile));
   };
 
+  // Ctrl+V with a file on the clipboard (a Flameshot screenshot, a copied
+  // image) takes the drop path: same chip, same alias, same vision gate. Plain
+  // text pastes keep the browser's default — only a paste that carries files
+  // is claimed, so a copied text never loses its newline handling. User
+  // report 2026-12-10: the image arrived in the paste event, nobody listened.
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.files).filter(isAcceptedDropFile);
+    if (files.length === 0) return;
+    e.preventDefault();
+    if (isBusy) return;
+    addFiles(files);
+  };
+
   const handleRemoveAttachment = (idx: number) => {
     setAttachments(prev => {
       const att = prev[idx];
@@ -1140,6 +1314,37 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   };
 
   // @-Autocomplete: prüft, ob der Cursor gerade hinter einem unvollständigen @-Token steht.
+  // The one-time suggestion over the composer (design/mockup-suggestions.html,
+  // decisions 2026-12-11): an empty chat offers the question everyone asks
+  // first — "overview" for a PDF/HTML root, "what does this mean here" for a
+  // branch cut from a passage. One pill in the quote slot, no icon, the
+  // card-action recipe; a click only fills the field, the user still sends.
+  // Gone for good once the chat holds a message (also when reopened), hidden
+  // while the field already carries text or a quote. A video root has the
+  // Video overview and a topic branch has no passage: neither gets a pill.
+  const suggestion: string | null = (() => {
+    if (!chat || chat.messages.length > 0) return null;
+    // Edge cases: a sent question clears the field before the optimistic
+    // bubble lands (sending), a first run has one job (pick a model), a
+    // running dictation owns the field, a quote already says what to ask.
+    if (input.trim() || composerQuote || sending || streaming || firstRun || isListening || isTranscribing) return null;
+    if (chat.parent_id) return chat.parent_word ? S.suggestMeaning : null;
+    if (chat.paper_id || chat.html_source_id) return S.suggestOverview;
+    return null;
+  })();
+  const applySuggestion = () => {
+    if (!suggestion) return;
+    setInput(suggestion);
+    // Focus after React has written the value, caret at the end so typing
+    // continues the sentence instead of prepending to it.
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     // Die Nebenfrage verschwindet beim ERSTEN Zeichen, das den Text wirklich
@@ -1282,14 +1487,51 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
           : null;
         target = resolved?.startContainer.parentElement ?? row;
       }
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      // A question parks just below the top edge, where a freshly sent
+      // question and the question navigation put it — not at the midline.
+      // Centering the ROW hid the bubble: the row also holds the correction
+      // card, so it can be taller than the column, and the bubble ended 92 px
+      // above the edge (coach-card jump, measured by Playwright 2026-12-14:
+      // "die Stelle leuchtet auf, nicht die Blase"). A marked passage still
+      // goes to the midline.
+      const isQuestion = !range && row.querySelector('[data-bubble="user"]') !== null;
+      const aim = () => {
+        if (isQuestion) {
+          const cRect = container.getBoundingClientRect();
+          const top = container.scrollTop + (row.getBoundingClientRect().top - cRect.top) - QUESTION_ANCHOR_GAP;
+          if (typeof container.scrollTo === 'function') {
+            container.scrollTo({ top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+          } else {
+            container.scrollTop = top;
+          }
+        } else {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      };
+      aim();
       if (opts?.flash === false) return;
       // Auf Scroll-Ruhe warten: 3 Frames ohne Positionsänderung (deckt auch
-      // den Fall "war schon im Sichtfeld" ab), harter Deckel bei 2 s.
+      // den Fall "war schon im Sichtfeld" ab) UND das Ziel im Sichtfeld —
+      // der sanfte Scroll setzt erst nach ein, zwei Frames ein, und die drei
+      // ruhigen Frames davor zündeten den Flash, während die Blase noch
+      // Tausende Pixel entfernt war (Playwright 2026-12-14: Glühen 300–1600
+      // ms, Ankunft bei 1700 ms). Steht der Scroll und das Ziel ist doch
+      // nicht zu sehen, wird nachgezielt (höchstens dreimal): nach einem
+      // Chat-Wechsel wächst der Inhalt über der Zeile noch, während der
+      // sanfte Scroll schon auf die alte Höhe zuläuft (gemessen: Blase
+      // 376 px über der Kante). Harter Deckel bei 4 s. Ohne Layout (jsdom)
+      // gilt das Ziel als sichtbar.
+      const inView = () => {
+        const c = container.getBoundingClientRect();
+        if (c.height === 0) return true;
+        const t = target.getBoundingClientRect();
+        return t.bottom > c.top && t.top < c.bottom;
+      };
       if (scrollSettleRafRef.current !== null) cancelAnimationFrame(scrollSettleRafRef.current);
       const startedAt = performance.now();
       let lastTop = container.scrollTop;
       let stableFrames = 0;
+      let reaims = 0;
       const tick = () => {
         const top = container.scrollTop;
         if (top === lastTop) {
@@ -1298,7 +1540,12 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
           stableFrames = 0;
           lastTop = top;
         }
-        if (stableFrames >= 3 || performance.now() - startedAt > 2000) {
+        if (stableFrames >= 3 && !inView() && reaims < 3) {
+          reaims++;
+          stableFrames = 0;
+          aim();
+        }
+        if ((stableFrames >= 3 && inView()) || performance.now() - startedAt > 4000) {
           scrollSettleRafRef.current = null;
           startFlash(messageId, range);
           return;
@@ -1315,6 +1562,12 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   const branchTraces = useMemo(
     () => groupBranchTraces(chat?.children, (chat?.messages ?? []).map((m) => m.id)),
     [chat?.children, chat?.messages],
+  );
+  // Free notes, placed like the branch lines: after the message they were
+  // written under, or above the first one when that anchor is gone.
+  const noteLines = useMemo(
+    () => groupNoteLines(notes, (chat?.messages ?? []).map((m) => m.id)),
+    [notes, chat?.messages],
   );
 
   // Rücksprung aus der Kopfzeile eines Zweigs: die zugehörige Zeile im
@@ -1338,7 +1591,133 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     else requestAnimationFrame(scroll);
   };
 
+  const chatBookmark = bookmark && bookmark.kind === 'chat' && chat && bookmark.chat_id === chat.id ? bookmark : null;
+  const bookmarkAfterId = useMemo(() => {
+    if (!chatBookmark || !chat) return null;
+    const anchor = chatBookmark.anchor as { afterMessageId: string | null };
+    const id = anchor.afterMessageId;
+    return id && chat.messages.some((m) => m.id === id) ? id : null;
+  }, [chatBookmark, chat]);
+  const [bookmarkFlash, setBookmarkFlash] = useState(false);
+  // 'idle' until the arrival film ran; 'card' = the owner's card is shown
+  // under the line. A chat switch starts over.
+  const [bookmarkStage, setBookmarkStage] = useState<'idle' | 'card'>('idle');
+  const bookmarkTimersRef = useRef<number[]>([]);
+  const clearBookmarkTimers = () => {
+    for (const t of bookmarkTimersRef.current) window.clearTimeout(t);
+    bookmarkTimersRef.current = [];
+  };
+  useEffect(() => {
+    setBookmarkStage('idle');
+    setBookmarkFlash(false);
+    clearBookmarkTimers();
+  }, [chat?.id]);
+  useEffect(() => () => clearBookmarkTimers(), []);
+  // A drop opens the card right here, the note field inside it — no roll,
+  // no flash (user, 2026-12-14). The pill never edits: the card does.
+  useEffect(() => {
+    if (bookmarkEditTick > 0) setBookmarkStage('card');
+  }, [bookmarkEditTick]);
+  useEffect(() => {
+    if (bookmarkCloseTick > 0) setBookmarkStage('idle');
+  }, [bookmarkCloseTick]);
+
+  // Scroll the line to the center, wait for the scroll to settle (3 quiet
+  // frames, 2 s cap — the message jump's rule), then flash. `then` runs
+  // after the flash. The line may not be in the DOM yet (chat still
+  // rendering): poll for it up to 3 s.
+  const rollToBookmark = (then?: () => void) => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const reduced = prefersReducedMotion();
+    const startedAt = performance.now();
+    const find = () => container.querySelector('[data-testid="bookmark-line"]');
+    const waitForLine = () => {
+      const line = find();
+      if (!line) {
+        if (performance.now() - startedAt > 3000) return;
+        requestAnimationFrame(waitForLine);
+        return;
+      }
+      line.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      if (reduced) { then?.(); return; }
+      let lastTop = container.scrollTop;
+      let stable = 0;
+      const t0 = performance.now();
+      const tick = () => {
+        const top = container.scrollTop;
+        if (top === lastTop) stable++; else { stable = 0; lastTop = top; }
+        if (stable >= 3 || performance.now() - t0 > 2000) {
+          setBookmarkFlash(true);
+          bookmarkTimersRef.current.push(window.setTimeout(() => {
+            setBookmarkFlash(false);
+            then?.();
+          }, FLASH_MS));
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    };
+    waitForLine();
+  };
+  // The arrival film (§05): content first at the top, then the roll.
+  useEffect(() => {
+    if (bookmarkArriveTick === 0 || !chatBookmark) return;
+    const container = scrollContainerRef.current;
+    if (container) container.scrollTop = 0;
+    clearBookmarkTimers();
+    setBookmarkStage('idle');
+    bookmarkTimersRef.current.push(window.setTimeout(() => rollToBookmark(() => setBookmarkStage('card')), prefersReducedMotion() ? 0 : 350));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookmarkArriveTick]);
+  // The drop zone: the gap between two rows nearest to the pointer, or the
+  // top of an empty transcript. Registered while this chat can take a drop.
+  useEffect(() => {
+    if (!onDropBookmark || !chat) return;
+    const chatId = chat.id;
+    return registerDropZone((point) => {
+      const container = scrollContainerRef.current;
+      if (!container) return null;
+      const box = container.getBoundingClientRect();
+      if (point.x < box.left || point.x > box.right || point.y < box.top || point.y > box.bottom) return null;
+      const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-testid^="message-row-"]'));
+      const rects = rows.map((r) => r.getBoundingClientRect());
+      const gap = nearestGap(rects, point.y);
+      if (!gap) {
+        return {
+          kind: 'chat',
+          anchor: { afterMessageId: null },
+          line: { left: box.left + 24, top: box.top + 24, width: box.width - 48 },
+          key: `${chatId}:top`,
+        };
+      }
+      const ref = rects[Math.max(0, gap.after)];
+      const afterMessageId = gap.after < 0 ? null : rows[gap.after].dataset.testid!.slice('message-row-'.length);
+      return {
+        kind: 'chat',
+        anchor: { afterMessageId },
+        line: { left: ref.left, top: gap.y, width: ref.width },
+        key: `${chatId}:${afterMessageId ?? 'top'}`,
+      };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onDropBookmark, chat?.id]);
+  const renderBookmarkLine = () => chatBookmark ? (
+    <div style={{ marginTop: chat && chat.messages.length ? '1.25rem' : '3rem' }} data-testid="bookmark-block">
+      <BookmarkLine
+        open={bookmarkStage === 'card'}
+        onToggle={() => setBookmarkStage((st) => (st === 'card' ? 'idle' : 'card'))}
+        flash={bookmarkFlash}
+      />
+      {bookmarkStage === 'card' && bookmarkCard && (
+        <div className="mt-3 max-w-[560px]" data-testid="bookmark-card-slot">{bookmarkCard}</div>
+      )}
+    </div>
+  ) : null;
+
   useImperativeHandle(ref, () => ({
+    scrollToBookmark: () => rollToBookmark(),
     focusComposer: (text?: string) => {
       const ta = textareaRef.current;
       if (!ta) return;
@@ -1387,6 +1766,9 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     [chat?.messages],
   );
   const [activeQuestion, setActiveQuestion] = useState(-1);
+  // How much of the active question's stretch (its top to the next question's
+  // top) has scrolled past the midline — the fill of the progress edge.
+  const [questionFraction, setQuestionFraction] = useState(0);
   const [listOverflows, setListOverflows] = useState(false);
 
   useEffect(() => {
@@ -1406,9 +1788,17 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
       // Bottom clamp: fully scrolled down → the last question is current,
       // even when a short/failed final answer keeps its top below the midline.
       const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 2;
-      setActiveQuestion(
-        currentQuestionIndex(tops, el.scrollTop + el.clientHeight / 2, atBottom),
-      );
+      const refLine = el.scrollTop + el.clientHeight / 2;
+      const active = currentQuestionIndex(tops, refLine, atBottom);
+      setActiveQuestion(active);
+      if (active >= 0) {
+        const start = tops[active];
+        const end = active + 1 < tops.length ? tops[active + 1] : el.scrollHeight;
+        const fraction = atBottom ? 1 : end > start ? (refLine - start) / (end - start) : 1;
+        setQuestionFraction(Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0);
+      } else {
+        setQuestionFraction(0);
+      }
     };
     measure();
     el.addEventListener('scroll', measure, { passive: true });
@@ -1419,9 +1809,26 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
     };
   }, [chat?.id, questions]);
 
+  // Parks the question just below the top edge of the column — the same
+  // spot a freshly sent question lands in — not at the midline (user report
+  // 2026-11-22: "should stop where the question is at the top, near the
+  // header"). Scrolls the container itself, not scrollIntoView: that would
+  // also drag ancestor panes along on a short chat.
   const jumpToQuestion = (index: number) => {
     const q = questions[Math.max(0, Math.min(questions.length - 1, index))];
-    if (q) jumpToMessage(q.messageId, undefined, { flash: false });
+    const container = scrollContainerRef.current;
+    const row = q && container?.querySelector(`[data-testid="message-row-${q.messageId}"]`);
+    if (!container || !row) return;
+    const delta = row.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    const top = container.scrollTop + delta - QUESTION_ANCHOR_GAP;
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({ top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    } else {
+      container.scrollTop = top;
+    }
+    // The view is parked at a question, not at the bottom — the ↓ button
+    // has to appear and streaming must not yank the view back down.
+    setPinned(false);
   };
 
   // Alt+↑/↓ — global, aber stumm, solange ein Eingabefeld fokussiert ist
@@ -1460,17 +1867,16 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
   }
 
   // Right padding that keeps the header text clear of the absolutely
-  // positioned action buttons (question stepper + Highlights).
-  const headerActionsPad =
-    onToggleHighlights || questions.length >= 2
-      ? onToggleHighlights && questions.length >= 2
-        ? 'pr-56 @max-[30rem]:pr-16'
-        : 'pr-32 @max-[30rem]:pr-8'
-      : '';
+  // positioned Highlights button. The question list no longer sits up here:
+  // it is the progress edge under the header (mockup-pdf-outline.html §09).
+  // The bookmark symbol (32 px + gap) sits behind the Highlights button.
+  const headerActionsPad = bookmarkSourceInHead
+    ? (onToggleHighlights ? 'pr-[10.5rem] @max-[30rem]:pr-20' : 'pr-12')
+    : (onToggleHighlights ? 'pr-32 @max-[30rem]:pr-8' : '');
 
   // Clicking the quote jumps to the branch's source.
-  const handleBranchedFromActivate = () => {
-    if (onBranchedFromClick) onBranchedFromClick();
+  const handleBranchedFromActivate = (anchor?: HTMLElement) => {
+    if (onBranchedFromClick) onBranchedFromClick(anchor);
     else onSelectChat(chat.parent_id!);
   };
 
@@ -1490,11 +1896,14 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
           der Titel reserviert Platz für den Highlights-Knopf (statt darunter
           zu laufen), und der Knopf wird unter 30rem zum reinen Icon
           (Nutzerkorrektur 2026-07-22). */}
-      {/* z-20: @container setzt contain:layout und KAPSELT damit den z-Index
+      {/* z-30: @container setzt contain:layout und KAPSELT damit den z-Index
           des Fragen-Popovers ein — ohne eigenes z-Level übermalen die später
           im DOM folgenden (positionierten) Nachrichten-Container das Popover
-          (Nutzer-Screenshot 2026-07-22, Matrix-Theme). */}
-      <div className="relative z-20 border-b border-gray-100 bg-white @container">
+          (Nutzer-Screenshot 2026-07-22, Matrix-Theme). Über z-20, weil die
+          Fortschrittskante darunter selbst z-20 trägt und als späteres
+          Geschwister die Zitat-Kurzinfo des Kopfs übermalte, sobald ihre
+          Abschnittszeile sichtbar war (Nutzer-Screenshot 2026-11-21). */}
+      <div className="relative z-30 border-b border-gray-100 bg-white @container">
         <div className="flex justify-center">
           {/* py-4 für BEIDE Header-Arten (Nutzerentscheidung 2026-08-06): der
               Wurzel-Header stand auf py-7 und wuchs mit einem zweizeiligen
@@ -1519,10 +1928,21 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                 <span className="material-icons mt-0.5 shrink-0 text-[14px] text-gray-400">subdirectory_arrow_left</span>
                 <div
                   ref={branchQuoteRef}
-                  className={`min-w-0 flex-1 leading-relaxed whitespace-nowrap ${hasMath(branchQuoteText) ? 'syflo-math-fade' : 'truncate'}`}
+                  /* Math quotes: a fixed-height flex box that clips top and
+                     bottom. The line box grows with the TALLEST inline
+                     formula in the whole quote — a `\begin{cases}` hidden
+                     far right of the fade still made the visible line 46 px
+                     (measured 2026-11-21). h-7 fits a textstyle formula with
+                     \left[…\right] and keeps the header near its text line
+                     (22.75 px). No ellipsis here anyway, so flex costs
+                     nothing; plain quotes keep `truncate`. */
+                  className={`min-w-0 flex-1 leading-relaxed whitespace-nowrap ${hasMath(branchQuoteText) ? 'syflo-math-fade flex h-7 items-center' : 'truncate'}`}
                   data-testid="branched-from-quote"
                   title={plainMathText(chat.title)}
                 >
+                  {/* ONE child for the flex box above: as two flex items the
+                      label lost its trailing space ("Branched from"V_k…). */}
+                  <span>
                   <span className="text-gray-400">{S.branchedFrom}</span>
                   {/* No <button>: buttons are atomic inline blocks that
                       cannot truncate — an inline <span> with link semantics
@@ -1534,33 +1954,41 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                     role="link"
                     tabIndex={0}
                     data-focus-item="chat-branched-from"
-                    onClick={handleBranchedFromActivate}
+                    onClick={(e) => handleBranchedFromActivate(e.currentTarget)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        handleBranchedFromActivate();
+                        handleBranchedFromActivate(e.currentTarget);
                       }
                     }}
                     className="cursor-pointer text-blue-600 hover:text-blue-800 font-medium transition-colors"
                   >
                     "<InlineMarkdown text={branchQuoteText} />"
                   </span>
+                  </span>
                 </div>
                 {/* Hover/focus tooltip replaces the old chevron+dropdown
                     (mockup-branch-header.html §03): only mounted when the
                     quote is actually cut, so short quotes get no unneeded
-                    affordance. Light card (bg-white/border-gray-100), NOT a
-                    dark bg-gray-900 tooltip: the matrix theme inverts the
-                    gray scale, so a dark tooltip would render light-on-white
-                    there. */}
+                    affordance. It wears the Kurzinfo bubble's look
+                    (`syflo-tip-card`, index.css) — it was a light card of its
+                    own before, which read as a different kind of popup next
+                    to every other hover bubble (user report 2026-11-22). A
+                    real element, not `data-tip`: the quote may hold formulas,
+                    which `attr()` cannot render. */}
                 {branchQuoteOverflows && (
                   <div
                     role="tooltip"
                     data-testid="branched-from-tooltip"
-                    className="pointer-events-none absolute left-5 top-full z-30 mt-2 max-w-sm rounded-lg border border-gray-100 bg-white px-3 py-2 text-[12.5px] leading-relaxed text-gray-700 opacity-0 shadow-2xl transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+                    className="syflo-quote-tooltip syflo-tip-card pointer-events-none absolute left-5 top-full z-30 mt-1.5 w-max max-w-[calc(100%-1.25rem)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
                   >
-                    <span className="absolute -top-1 left-4 h-2 w-2 rotate-45 border-l border-t border-gray-100 bg-white" />
-                    "<InlineMarkdown text={branchQuoteText} />"
+                    {/* Display math stays a block ONLY here: the header line
+                        folds it inline to keep its one-line contract, the
+                        tooltip is where the whole formula is meant to be
+                        read (user request 2026-11-21). No quote marks: a
+                        quote opening with a display block left the opening
+                        `"` alone on its own line. */}
+                    <InlineMarkdown text={branchQuoteText} displayMath="block" />
                   </div>
                 )}
               </div>
@@ -1601,7 +2029,8 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
               <>
                 <h2
                   className={`font-semibold text-gray-900 break-words line-clamp-2 text-base ${headerActionsPad}`}
-                  title={plainMathText(chat.title)}
+                  data-overflow-label=""
+                  {...overflowTip(plainMathText(chat.title), { wide: true })}
                 >
                   <MathText text={chat.title} />
                 </h2>
@@ -1620,14 +2049,15 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                       tabIndex={0}
                       data-focus-item="chat-trace-back"
                       data-testid="trace-back-link"
-                      onClick={handleBranchedFromActivate}
+                      onClick={(e) => handleBranchedFromActivate(e.currentTarget)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          handleBranchedFromActivate();
+                          handleBranchedFromActivate(e.currentTarget);
                         }
                       }}
-                      title={parentTitle ? plainMathText(parentTitle) : undefined}
+                      data-overflow-label=""
+                      {...overflowTip(parentTitle ? plainMathText(parentTitle) : undefined)}
                       className="min-w-0 cursor-pointer truncate font-medium text-blue-600 transition-colors hover:text-blue-800"
                     >
                       {parentTitle ? <MathText text={parentTitle} /> : S.branchedFrom.trim()}
@@ -1638,17 +2068,12 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
             )}
           </div>
         </div>
-        {(onToggleHighlights || questions.length >= 2) && (
+        {onToggleHighlights && (
           <div className="absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-2">
-            <QuestionNavButton
-              questions={questions}
-              activeIndex={activeQuestion}
-              onJump={(id) => jumpToMessage(id, undefined, { flash: false })}
-            />
             {/* Kein aria-label an diesem Knopf: seine Beschriftung steht als
                 Text darin. Die Kurzinfo erklärt nur die Symbol-Stufe unter
                 30rem — ein aria-label würde den sichtbaren Namen überschreiben. */}
-            {onToggleHighlights && (
+            {(
               <button
                 type="button"
                 aria-pressed={highlightsOpen ?? false}
@@ -1665,9 +2090,44 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                 <span className="@max-[30rem]:hidden">{S.highlightsButton}</span>
               </button>
             )}
+            {/* The bookmark symbol, LAST at the right end (ADR-0022 §00 A):
+                drag it to where you stopped; filled while the tree has one. */}
+            {onDropBookmark && bookmarkSourceInHead && (
+              <BookmarkSource
+                active={Boolean(bookmark)}
+                onDrop={onDropBookmark}
+                onJump={onJumpToBookmark}
+                focusItem="chat-bookmark"
+                testId="chat-bookmark-source"
+              />
+            )}
           </div>
         )}
       </div>
+
+      {/* Progress edge under the header (design/mockup-pdf-outline.html §09,
+          decision C6, 2026-11-20): the questions of this chat as the list,
+          one segment per question, filled to the reading position. The same
+          bar the PDF pane shows for the paper's sections. From two questions
+          on — with one there is nothing to navigate. */}
+      {questions.length >= 2 && (
+        <ProgressEdgeBar
+          id="chat-questions"
+          items={questions.map((q) => ({
+            key: q.messageId,
+            label: <span className={q.quoteOnly ? 'italic' : undefined}><MathText text={q.text} /></span>,
+            text: q.text,
+            level: 1,
+          }))}
+          activeIndex={activeQuestion}
+          segments={questions.map((_, i) => ({ index: i, weight: 1 }))}
+          activeSegment={activeQuestion}
+          segmentFraction={questionFraction}
+          counter={`${Math.max(0, activeQuestion) + 1} / ${questions.length}`}
+          menuLabel={QS.popoverHeading}
+          onJump={jumpToQuestion}
+        />
+      )}
 
       {/* Alles unterhalb des Headers in einem relativen Container, damit der
           Highlights-Drawer sich exakt darüberlegen kann — der Header (und
@@ -1675,10 +2135,14 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
       <div className="relative flex-1 min-h-0 flex flex-col">
 
       {/* Message list */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
+      <div ref={scrollContainerRef} data-testid="chat-scroll-container" className="flex-1 overflow-y-auto">
         <div className="flex justify-center">
           <div
-            className={`${chatColumnClass} flex flex-col py-8`}
+            // Keyed by chat: a chat switch mounts a fresh shell, and the
+            // fade-up on mount is the transition between the two chats
+            // (user report 2026-11-21: the swap was a hard cut).
+            key={chat.id}
+            className={`${chatColumnClass} syflo-content-in flex flex-col py-8`}
             style={chatColumnStyle}
             data-testid="chat-content-shell"
           >
@@ -1687,7 +2151,8 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
             {chat.messages.length === 0 && (
               <div className="w-full pt-16 text-center text-sm text-gray-400">
                 <p className="text-base font-medium text-gray-500 mb-1">{S.emptyChatTitle}</p>
-                <p className="text-xs">{S.emptyChatHint}</p>
+                {/* The right-click hint yields to the pill (mockup §01 B). */}
+                {!suggestion && <p className="text-xs">{S.emptyChatHint}</p>}
               </div>
             )}
 
@@ -1713,6 +2178,15 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                 />
               </div>
             )}
+            {noteLines.leading.length > 0 && onUpdateNote && (
+              <div style={chat.messages.length ? { marginBottom: '1.25rem' } : { marginTop: '3rem' }}>
+                <NoteLine notes={noteLines.leading} onUpdate={onUpdateNote} onDelete={onDeleteNote} voiceRecorderFactory={voiceRecorderFactory} />
+              </div>
+            )}
+            {/* Bookmark on top: anchor null, or its message is gone. */}
+            {chatBookmark && bookmarkAfterId === null && (
+              <div style={chat.messages.length ? { marginBottom: '1.25rem' } : undefined}>{renderBookmarkLine()}</div>
+            )}
 
             {orderMessages(chat.messages).map((msg, i, ordered) => {
               const isLastAssistant = msg.role === 'assistant' && i === ordered.length - 1;
@@ -1721,6 +2195,17 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                 .filter(c => c.parent_word)
                 .map(c => ({ word: c.parent_word!, chatId: c.id }));
               const traces = branchTraces.byMessageId.get(msg.id);
+              // Only the LAST question can be asked differently, and only
+              // while nothing is being answered (mockup-ask-again §01/§04);
+              // a question that exists only locally has no id to rewrite.
+              const lastQuestionId = [...ordered].reverse().find((m) => m.role === 'user')?.id;
+              const reaskable =
+                Boolean(onReaskMessage) && msg.role === 'user' && msg.id === lastQuestionId
+                && !sending && !streaming && !loading && !firstRun && !msg.id.startsWith('temp-');
+              const reaskHighlightsLost = reaskable
+                ? (chatHighlights ?? []).filter((h) => ordered.slice(i).some((m) => m.id === h.messageId)).length
+                : 0;
+              const dimmed = reaskId !== null && msg.id !== reaskId;
               return (
                 <Fragment key={msg.id}>
                 <div
@@ -1732,7 +2217,19 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                   // Testbarer Marker für den punktgenauen Markierungs-Flash —
                   // jsdom hat keine Custom Highlight API, das Malen no-opt dort.
                   data-flash-range={flashRange?.messageId === msg.id ? 'true' : undefined}
-                  className={flashMessageId === msg.id ? 'syflo-hl-flash rounded-xl' : undefined}
+                  className={
+                    [
+                      // An answer spans the column, so its row may glow; a
+                      // question is a bubble on the right, and the glow hugs
+                      // the bubble ([data-bubble="user"], index.css) — the
+                      // row-wide glow lit the empty left half ("mehr als die
+                      // Blase", coach-card jump, 2026-12-06).
+                      flashMessageId === msg.id && msg.role !== 'user' ? 'syflo-hl-flash rounded-xl' : '',
+                      // While a question is being reworded everything else
+                      // steps back (mockup-ask-again §02).
+                      dimmed ? 'opacity-40 transition-opacity' : '',
+                    ].filter(Boolean).join(' ') || undefined
+                  }
                   style={{
                     marginTop: i === 0 ? 0 : '2rem',
                     // Glow in der Akzentfarbe (Nutzerkorrektur 2026-07-21:
@@ -1760,6 +2257,21 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                       streamingMessageIds ? streamingMessageIds.has(msg.id) : isLastAssistant
                     }
                     onRetryMessage={onRetryMessage}
+                    reask={
+                      reaskable && onReaskMessage
+                        ? {
+                            editing: reaskId === msg.id,
+                            onStart: () => setReaskId(msg.id),
+                            onCancel: () => setReaskId(null),
+                            onSubmit: (content) => {
+                              setReaskId(null);
+                              onReaskMessage(msg, content);
+                            },
+                            highlightsLost: reaskHighlightsLost,
+                          }
+                        : undefined
+                    }
+                    voiceRecorderFactory={voiceRecorderFactory}
                     onSaveSearchKey={onSaveSearchKey}
                     searchKeyStored={searchKeyStored}
                     // The HTML source's frozen-resources card hangs under the
@@ -1791,7 +2303,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                     branchWords={branchWords}
                     videoYoutubeId={videoYoutubeId}
                     onTimeMarkClick={onTimeMarkClick}
-                    onBranchClick={onSelectChat}
+                    onBranchClick={onBranchWordClick ?? onSelectChat}
                     // Ahead-link of the queued note (§07): jumps to the chat
                     // whose question the queue is answering right now.
                     onOpenChat={onSelectChat}
@@ -1799,6 +2311,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                     // zur Textstelle (mockup-quote-jump-to-source.html).
                     onQuoteClick={onQuoteClick}
                     highlights={chatHighlights}
+                    notedIds={notedHighlightIds}
                     onChatSelection={onChatSelection}
                     onHighlightContextMenu={onHighlightContextMenu}
                     pendingSelection={pendingSelection}
@@ -1820,6 +2333,15 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                     />
                   </div>
                 )}
+                {(() => {
+                  const lines = noteLines.byMessageId.get(msg.id);
+                  return lines && lines.length > 0 && onUpdateNote ? (
+                    <div style={{ marginTop: '1.25rem' }}>
+                      <NoteLine notes={lines} onUpdate={onUpdateNote} onDelete={onDeleteNote} voiceRecorderFactory={voiceRecorderFactory} />
+                    </div>
+                  ) : null;
+                })()}
+                {bookmarkAfterId === msg.id && renderBookmarkLine()}
                 </Fragment>
               );
             })}
@@ -1937,9 +2459,10 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                 onClick={onOpenSetup}
                 data-testid="first-run-strip"
                 className="mb-2 mx-2 flex w-[calc(100%-1rem)] items-center gap-2 rounded-xl border border-blue-100 bg-blue-50/60 px-3 py-2.5 text-left transition-colors hover:bg-blue-50"
+                {...overflowTipFromText({ wide: true })}
               >
                 <KeyRound size={13} className="shrink-0 text-blue-600" />
-                <span className="min-w-0 flex-1 truncate text-[13px] text-gray-700">
+                <span data-overflow-label="" className="min-w-0 flex-1 truncate text-[13px] text-gray-700">
                   {S.firstRunBanner}
                   {' — '}
                   <span className="font-semibold text-blue-700">{S.firstRunBannerAction}</span>
@@ -2031,6 +2554,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                       // key is pasted AND where a local model is downloaded.
                       onClick={() => onOpenSettingsForProvider?.(opt.provider)}
                       data-testid={`vision-setup-row-${opt.model}`}
+                      {...overflowTipFromText()}
                       className={`flex w-full items-center gap-2 px-2.5 py-2 text-left transition-colors hover:bg-gray-50 ${
                         i > 0 ? 'border-t border-gray-200' : ''
                       }`}
@@ -2039,8 +2563,8 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                         ? <Zap size={13} className="shrink-0 text-blue-600" />
                         : <Cpu size={13} className="shrink-0 text-gray-400" />}
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[13px] font-semibold text-gray-900">{opt.label}</span>
-                        <span className={`block truncate text-[11.5px] ${opt.kind === 'cloud' ? 'text-blue-700' : 'text-gray-500'}`}>
+                        <span data-overflow-label="" className="block truncate text-[13px] font-semibold text-gray-900">{opt.label}</span>
+                        <span data-overflow-label="" className={`block truncate text-[11.5px] ${opt.kind === 'cloud' ? 'text-blue-700' : 'text-gray-500'}`}>
                           {opt.kind === 'cloud'
                             ? S.visionCloudRow(opt.requestsPerDay ?? 0)
                             : S.visionLocalRow(opt.size ?? '')}
@@ -2123,10 +2647,11 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                     aria-haspopup="menu"
                     aria-expanded={branchPickerOpen}
                     data-testid="branch-target"
+                    {...overflowTip(plainMathText(S.branchUnder(branchTargetTitle)))}
                     className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md px-1 py-0.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-700"
                   >
                     <CornerDownRight size={11} className="shrink-0" />
-                    <span className="truncate">{S.branchUnder(branchTargetTitle)}</span>
+                    <span data-overflow-label="" className="truncate">{S.branchUnder(branchTargetTitle)}</span>
                     <ChevronDown size={11} className="shrink-0" />
                   </button>
                   {branchPickerOpen && (
@@ -2147,6 +2672,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                           role="menuitem"
                           onClick={() => { setBranchTargetId(target.id); setBranchPickerOpen(false); }}
                           data-testid={`branch-target-item-${target.id}`}
+                          {...overflowTip(plainMathText(target.title))}
                           className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] transition-colors ${
                             target.id === effectiveBranchTargetId
                               ? 'bg-blue-50 font-medium text-blue-700'
@@ -2157,13 +2683,30 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                           style={{ paddingLeft: i === 0 ? undefined : `${12 + target.depth * 14}px` }}
                         >
                           {i === 0 && <GitBranch size={12} className="shrink-0 text-current opacity-60" />}
-                          <span className="min-w-0 flex-1 truncate"><MathText text={target.title} /></span>
+                          <span data-overflow-label="" className="min-w-0 flex-1 truncate"><MathText text={target.title} /></span>
                           {target.id === effectiveBranchTargetId && <Check size={12} className="shrink-0" />}
                         </button>
                       ))}
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* The row's test id must not equal the pill's focus item:
+                findItemPieces matches data-testid too, and a wrapper matched
+                first swallowed Enter (found with Playwright, 2026-12-11). */}
+            {suggestion && (
+              <div className="mb-2 mx-2 flex flex-wrap gap-1.5" data-testid="composer-suggestion-row">
+                <button
+                  type="button"
+                  onClick={applySuggestion}
+                  data-focus-item="composer-suggestion"
+                  data-testid="composer-suggestion-pill"
+                  className={CARD_ACTION_BTN}
+                >
+                  {suggestion}
+                </button>
               </div>
             )}
 
@@ -2175,6 +2718,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
               <div
                 className="mb-2 mx-2 flex items-start gap-2.5 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2"
                 data-testid="composer-quote"
+                {...overflowTip(plainMathText(composerQuote.text), { wide: true })}
               >
                 <span
                   aria-hidden="true"
@@ -2182,12 +2726,12 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                   style={{ background: composerQuote.color ? HIGHLIGHT_HEX[composerQuote.color] : '#CBD5E1' }}
                 />
                 <div className="min-w-0 flex-1">
-                  <p className="text-[12.5px] leading-relaxed text-gray-700 line-clamp-3">
+                  <p data-overflow-label="" className="text-[12.5px] leading-relaxed text-gray-700 line-clamp-3">
                     <MathText text={composerQuote.text} />
                   </p>
                   <p className="mt-0.5 flex items-center gap-1 text-[11px] font-medium text-gray-400">
                     <MessageSquareQuote size={11} className="shrink-0" />
-                    <span className={hasMath(composerQuote.sourceLabel) ? 'syflo-math-fade' : 'truncate'}><MathText text={S.quoteFrom(composerQuote.sourceLabel)} /></span>
+                    <span data-overflow-label={plainMathText(S.quoteFrom(composerQuote.sourceLabel))} className={hasMath(composerQuote.sourceLabel) ? 'syflo-math-fade' : 'truncate'}><MathText text={S.quoteFrom(composerQuote.sourceLabel)} /></span>
                   </p>
                 </div>
                 <button
@@ -2300,8 +2844,8 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                         data-testid="attach-menu-upload-pdf"
                       >
                         <FileText size={16} className="text-gray-500 shrink-0" />
-                        <span>{S.menuFile}</span>
-                        <span className="ml-auto rounded-full bg-blue-50 px-1.5 text-[10px] font-semibold text-blue-700">
+                        <span className="whitespace-nowrap">{S.menuFile}</span>
+                        <span className="ml-auto shrink-0 whitespace-nowrap rounded-full bg-blue-50 px-1.5 text-[10px] font-semibold text-blue-700">
                           {S.menuFileKinds}
                         </span>
                       </button>
@@ -2390,7 +2934,7 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                 <div
                   ref={highlightRef}
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 w-full overflow-hidden px-2 py-[10px] text-[16px] leading-[1.5] whitespace-pre-wrap break-words text-gray-900"
+                  className="pointer-events-none absolute inset-0 w-full overflow-hidden px-2 py-[10px] text-[16px] leading-[1.5] whitespace-pre-wrap break-words text-gray-900 motion-safe:transition-[height] motion-safe:duration-100 motion-safe:ease-out"
                   data-testid="chat-textarea-highlight"
                 >
                   {renderComposerHighlight(input)}
@@ -2405,12 +2949,21 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                   onChange={handleInputChange}
                   onKeyDown={handleKeyDown}
                   onKeyUp={handleKeyUp}
+                  onPaste={handlePaste}
                   onScroll={syncHighlightScroll}
                   placeholder={isListening || isTranscribing ? '' : composerQuote ? S.placeholderAskQuote : S.placeholderAsk}
                   rows={1}
                   disabled={isBusy}
                   readOnly={isListening || isTranscribing}
-                  className="relative min-h-[44px] w-full min-w-0 bg-transparent px-2 py-[10px] text-[16px] text-transparent caret-gray-900 outline-none resize-none leading-[1.5] disabled:opacity-50 placeholder:text-transparent placeholder:whitespace-nowrap placeholder:overflow-hidden"
+                  // The browser's spell-check squiggles are painted on this
+                  // (text-transparent) layer regardless of the colour, so they
+                  // appeared at once while the overlay text was still fading
+                  // in — the "text before the field" the user saw (Electron
+                  // screencast 2026-12-06). The dictionary is the system's,
+                  // not the chat's language, so it flagged nearly every German
+                  // word anyway.
+                  spellCheck={false}
+                  className="relative min-h-[44px] w-full min-w-0 bg-transparent px-2 py-[10px] text-[16px] text-transparent caret-gray-900 outline-none resize-none leading-[1.5] disabled:opacity-50 placeholder:text-transparent placeholder:whitespace-nowrap placeholder:overflow-hidden motion-safe:transition-[height] motion-safe:duration-100 motion-safe:ease-out"
                   data-testid="chat-textarea"
                 />
                 {!input && !isListening && (
@@ -2443,7 +2996,10 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                   data-focus-item="composer-mic"
                   data-testid="mic-button"
                 >
-                  {isTranscribing
+                  {/* Ein Ring pro Arbeit: wartet ein Senden auf das
+                      Transkript, dreht der Senden-Knopf — das Mikrofon
+                      wird still, statt daneben ein zweites Mal zu drehen. */}
+                  {isTranscribing && !sendQueued
                     ? <Loader2 size={20} strokeWidth={1.9} className="animate-spin" />
                     : isListening
                       ? <MicOff size={20} strokeWidth={1.9} />
@@ -2494,14 +3050,21 @@ export function ChatArea({ chat, videoYoutubeId, onTimeMarkClick, loading, strea
                   // tooltip has to name the way out — a disabled arrow with
                   // nothing to read is the dead end the mockup warns about
                   // (data-tip survives `disabled`, see index.css).
-                  disabled={firstRun || isBusy || isListening || isTranscribing || (!input.trim() && attachments.length === 0)}
+                  // Während der Aufnahme bleibt der Knopf offen: der Klick
+                  // beendet das Diktat und schickt das Transkript ab (siehe
+                  // handleSend). Erst die Transkription sperrt ihn — und dann
+                  // zeigt er den Ring, wenn ein Senden darauf wartet.
+                  disabled={firstRun || isBusy || isTranscribing || (!isListening && !input.trim() && attachments.length === 0)}
+                  aria-busy={sendQueued && isTranscribing}
                   data-tip={firstRun ? S.firstRunSendTip : S.send} data-tip-end=""
                   aria-label={firstRun ? S.firstRunSendTip : S.send}
                   data-focus-item="composer-send"
                   data-testid="send-button"
-                  className={`shrink-0 w-9 h-9 @max-[30rem]:ml-auto flex items-center justify-center rounded-full bg-blue-600 text-white transition-all hover:bg-blue-700 disabled:opacity-30 disabled:cursor-not-allowed ${composerMultiline ? 'ml-auto' : ''}`}
+                  className={`shrink-0 w-9 h-9 @max-[30rem]:ml-auto flex items-center justify-center rounded-full bg-blue-600 text-white transition-all hover:bg-blue-700 disabled:opacity-30 disabled:cursor-not-allowed ${sendQueued && isTranscribing ? 'disabled:opacity-100' : ''} ${composerMultiline ? 'ml-auto' : ''}`}
                 >
-                  <ArrowUp size={20} strokeWidth={2.25} />
+                  {sendQueued && isTranscribing
+                    ? <Loader2 size={20} strokeWidth={1.9} className="animate-spin" />
+                    : <ArrowUp size={20} strokeWidth={2.25} />}
                 </button>
               )}
             </div>

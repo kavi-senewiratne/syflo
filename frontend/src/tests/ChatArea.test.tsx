@@ -209,7 +209,10 @@ describe('ChatArea', () => {
     try {
       act(() => ref.current!.scrollToMessage('m1'));
 
-      expect(scrollIntoView).toHaveBeenCalled();
+      // A question parks below the top edge by scrolling the column itself
+      // (like the question navigation), never via scrollIntoView, which
+      // centered a row taller than the column and hid the bubble (2026-12-14).
+      expect(scrollIntoView).not.toHaveBeenCalledWith(expect.objectContaining({ block: 'center' }));
       const row = screen.getByTestId('message-row-m1');
       // Der Flash startet erst nach Scroll-Ruhe (3 stabile rAF-Frames,
       // Nutzerkorrektur 2026-07-22) — sonst verpasst man das Aufblinken,
@@ -220,6 +223,10 @@ describe('ChatArea', () => {
         vi.advanceTimersByTime(100);
       });
       expect(row).toHaveAttribute('data-flash', 'true');
+      // A question glows on its bubble, never on the full-width row (the row
+      // lit the empty half left of the bubble; coach-card jump, 2026-12-06).
+      expect(row).not.toHaveClass('syflo-hl-flash');
+      expect(row.querySelector('[data-bubble="user"]')).not.toBeNull();
 
       act(() => {
         vi.advanceTimersByTime(1600);
@@ -348,6 +355,30 @@ describe('ChatArea', () => {
     expect(quote.querySelector('.katex')).not.toBeNull();
     expect(quote.textContent).not.toContain('$E(w_t)$');
     expect(quote.textContent).toContain('Energie');
+  });
+
+  it('keeps $$…$$ display math in the branched-from quote on one line; only the tooltip shows it as a block (2026-11-21)', async () => {
+    // The quote opened with a display formula; normalizeMathDelimiters turns
+    // `$$…$$` into a block and the header stacked the formulas under each
+    // other instead of clipping to one line.
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(900);
+    const clientSpy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
+    try {
+      const word =
+        '$$V_k(x) = \\min \\left[ g(x), \\max_{u \\in U} V_{k+1}(f(x, u, d)) \\right]$$ $g(x)$: Margin-Funktion. $$\\phi(x) := \\begin{cases} a & b \\\\ c & d \\end{cases}$$';
+      const childChat = { ...mockChat, parent_word: word, parent_id: '0' };
+      render(<ChatArea chat={childChat} loading={false} {...defaultProps} />);
+      const quote = screen.getByTestId('branched-from-quote');
+      expect(quote.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(3);
+      expect(quote.querySelector('.katex-display')).toBeNull();
+      expect(quote.className).toContain('syflo-math-fade');
+      const tooltip = await screen.findByTestId('branched-from-tooltip');
+      expect(tooltip.querySelectorAll('.katex-display').length).toBe(2);
+      expect(tooltip.textContent).toContain('Margin-Funktion');
+    } finally {
+      scrollSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
   });
 
   it('uses the same spacing between all message bubbles', () => {
@@ -489,6 +520,81 @@ describe('ChatArea', () => {
 
       fireEvent.dragLeave(zone, { dataTransfer: dt });
       expect(screen.queryByTestId('chat-drop-overlay')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('Einfügen von Dateien per Strg+V ins Eingabefeld', () => {
+    // Hilfsobjekt wie beim Drop: minimales ClipboardData-Substitut für jsdom.
+    const clipboardWith = (files: File[], text = '') => ({
+      types: files.length > 0 ? ['Files'] : ['text/plain'],
+      files,
+      getData: () => text,
+    });
+
+    it('fügt ein eingefügtes Bild als Anhang mit @foto-Alias hinzu', async () => {
+      render(<ChatArea chat={mockChat} loading={false} {...defaultProps} />);
+      const textarea = screen.getByPlaceholderText(/ask/i);
+      const cd = clipboardWith([new File(['x'], 'shot.png', { type: 'image/png' })]);
+
+      fireEvent.paste(textarea, { clipboardData: cd });
+
+      expect(await screen.findByTestId('attachment-alias')).toHaveTextContent('@foto1');
+    });
+
+    it('lässt eine reine Text-Einfügung beim Browser (kein Anhang, Standard nicht verhindert)', () => {
+      render(<ChatArea chat={mockChat} loading={false} {...defaultProps} />);
+      const textarea = screen.getByPlaceholderText(/ask/i);
+      const cd = clipboardWith([], 'hallo');
+
+      const notPrevented = fireEvent.paste(textarea, { clipboardData: cd });
+
+      expect(notPrevented).toBe(true);
+      expect(screen.queryByTestId('attachment-alias')).not.toBeInTheDocument();
+    });
+
+    it('reicht ein eingefügtes Bild an /branch weiter und räumt den Chip ab (2026-12-11)', async () => {
+      const onOpenTopicBranch = vi.fn().mockResolvedValue(undefined);
+      render(<ChatArea chat={mockChat} loading={false} {...defaultProps} onOpenTopicBranch={onOpenTopicBranch} />);
+      const textarea = screen.getByPlaceholderText(/ask/i);
+      const file = new File(['x'], 'shot.png', { type: 'image/png' });
+      fireEvent.paste(textarea, { clipboardData: clipboardWith([file]) });
+      expect(await screen.findByTestId('attachment-alias')).toHaveTextContent('@foto1');
+
+      fireEvent.change(textarea, { target: { value: '/branch Was ist die gelbe Fläche?' } });
+      fireEvent.keyDown(textarea, { key: 'Enter' });
+
+      expect(onOpenTopicBranch).toHaveBeenCalledTimes(1);
+      const [topic, parentId, attachments] = onOpenTopicBranch.mock.calls[0];
+      expect(topic).toBe('Was ist die gelbe Fläche?');
+      expect(parentId).toBe(mockChat.id);
+      expect(attachments).toHaveLength(1);
+      expect(attachments[0].alias).toBe('@foto1');
+      expect(attachments[0].file).toBe(file);
+      expect(defaultProps.onSendMessage).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.queryByTestId('attachment-alias')).not.toBeInTheDocument());
+    });
+
+    it('gibt den Chip zurück, wenn der Zweig nicht geöffnet werden kann', async () => {
+      const onOpenTopicBranch = vi.fn().mockRejectedValue(new Error('offline'));
+      render(<ChatArea chat={mockChat} loading={false} {...defaultProps} onOpenTopicBranch={onOpenTopicBranch} />);
+      const textarea = screen.getByPlaceholderText(/ask/i);
+      fireEvent.paste(textarea, { clipboardData: clipboardWith([new File(['x'], 'shot.png', { type: 'image/png' })]) });
+      await screen.findByTestId('attachment-alias');
+
+      fireEvent.change(textarea, { target: { value: '/branch Thema' } });
+      fireEvent.keyDown(textarea, { key: 'Enter' });
+
+      expect(await screen.findByTestId('attachment-alias')).toHaveTextContent('@foto1');
+    });
+
+    it('ignoriert nicht unterstützte Dateitypen beim Einfügen', () => {
+      render(<ChatArea chat={mockChat} loading={false} {...defaultProps} />);
+      const textarea = screen.getByPlaceholderText(/ask/i);
+      const cd = clipboardWith([new File(['x'], 'app.exe', { type: 'application/octet-stream' })]);
+
+      fireEvent.paste(textarea, { clipboardData: cd });
+
+      expect(screen.queryByTestId('attachment-alias')).not.toBeInTheDocument();
     });
   });
 
@@ -658,6 +764,46 @@ describe('ChatArea', () => {
       expect(getUserMedia).not.toHaveBeenCalled();
     });
 
+    // Senden-Knopf während der Aufnahme = Diktat beenden + abschicken, sobald
+    // das Transkript steht (Nutzerwunsch 2026-11-20). Prüft Verhalten UND
+    // Gestaltung: der Knopf bleibt offen, zeigt den Ring (aria-busy) und
+    // kehrt danach zum Pfeil zurück.
+    it('Klick auf Senden während der Aufnahme stoppt das Diktat und sendet das Transkript', async () => {
+      let resolveFetch!: (v: unknown) => void;
+      fetchMock.mockImplementation(() => new Promise(r => { resolveFetch = r; }));
+      renderWithVoice();
+      const textarea = screen.getByTestId('chat-textarea');
+      textarea.focus();
+
+      // Aufnahme per Mikrofon-Knopf starten — Eingabefeld ist leer.
+      fireEvent.click(screen.getByTestId('mic-button'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      expect(screen.getByTestId('voice-waveform-row')).toBeInTheDocument();
+      const send = screen.getByTestId('send-button');
+      expect(send).not.toBeDisabled();
+
+      // Senden klicken: Aufnahme endet, Transkription läuft, Knopf dreht.
+      fireEvent.click(send);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      expect(screen.queryByTestId('voice-waveform-row')).not.toBeInTheDocument();
+      // One transcription (the warm-up POST /api/transcribe/warm is a second fetch).
+      expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/transcribe')).toHaveLength(1);
+      expect(defaultProps.onSendMessage).not.toHaveBeenCalled();
+      expect(screen.getByTestId('send-button')).toHaveAttribute('aria-busy', 'true');
+      expect(screen.getByTestId('send-button').querySelector('.animate-spin')).not.toBeNull();
+      // Ein Ring pro Arbeit: das Mikrofon dreht NICHT zusätzlich.
+      expect(screen.getByTestId('mic-button').querySelector('.animate-spin')).toBeNull();
+
+      await act(async () => {
+        resolveFetch({ ok: true, json: async () => ({ text: 'hallo welt' }) });
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(defaultProps.onSendMessage).toHaveBeenCalledTimes(1);
+      expect((defaultProps.onSendMessage as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe('hallo welt');
+      expect(screen.getByTestId('send-button')).not.toHaveAttribute('aria-busy', 'true');
+      expect(screen.getByTestId('send-button').querySelector('.animate-spin')).toBeNull();
+    });
+
     it('Enter während der Transkription sendet, sobald das Transkript da ist', async () => {
       let resolveFetch!: (v: unknown) => void;
       fetchMock.mockImplementation(() => new Promise(r => { resolveFetch = r; }));
@@ -670,7 +816,7 @@ describe('ChatArea', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(350); });
       fireEvent.keyUp(textarea, { key: ' ', code: 'Space' });
       await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/transcribe')).toHaveLength(1);
 
       // Enter jetzt = Senden vormerken, noch nichts abschicken
       fireEvent.keyDown(textarea, { key: 'Enter' });

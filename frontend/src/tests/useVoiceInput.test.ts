@@ -49,6 +49,14 @@ function jsonResponse(text: string) {
   return { ok: true, json: async () => ({ text }) };
 }
 
+// Seit dem Vorwärmen (2026-11-22) geht beim Start ein POST /api/transcribe/warm
+// raus. Der Fetch-Mock verzweigt nach URL: warm antwortet immer 204, nur das
+// WAV an /api/transcribe nimmt die hier eingereihten Einmal-Antworten.
+let transcribeQueue: Array<() => Promise<unknown>>;
+function nextTranscribe(impl: () => Promise<unknown>) {
+  transcribeQueue.push(impl);
+}
+
 beforeEach(() => {
   const fakeTrack = { stop: vi.fn() };
   getUserMedia = vi.fn(async () => ({ getTracks: () => [fakeTrack] }));
@@ -56,7 +64,12 @@ beforeEach(() => {
     configurable: true,
     value: { getUserMedia },
   });
-  fetchMock = vi.fn(async () => jsonResponse(' hallo welt '));
+  transcribeQueue = [];
+  fetchMock = vi.fn(async (url: string) => {
+    if (url === '/api/transcribe/warm') return { ok: true, status: 204 };
+    const next = transcribeQueue.shift();
+    return next ? next() : jsonResponse(' hallo welt ');
+  });
   vi.stubGlobal('fetch', fetchMock);
 });
 
@@ -193,8 +206,10 @@ describe('useVoiceInput – Diktat wird beim Stoppen transkribiert', () => {
 
     await act(async () => { result.current.stopListening(); await flush(); });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
+    // Aufruf 1 = Vorwärmen beim Start, Aufruf 2 = das eine WAV beim Stopp.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/transcribe/warm');
+    const [url, init] = fetchMock.mock.calls[1];
     expect(url).toBe('/api/transcribe');
     expect(init.method).toBe('POST');
     expect(init.headers['Content-Type']).toBe('audio/wav');
@@ -212,13 +227,15 @@ describe('useVoiceInput – Diktat wird beim Stoppen transkribiert', () => {
     fakeRecorder.samples = new Float32Array(0);
     await act(async () => { result.current.stopListening(); await flush(); });
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    // Nur das Vorwärmen beim Start, kein WAV.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/transcribe/warm');
     expect(onTranscript).not.toHaveBeenCalled();
   });
 
   it('does not emit when the server returns empty text', async () => {
     const onTranscript = vi.fn();
-    fetchMock.mockResolvedValueOnce(jsonResponse('  '));
+    nextTranscribe(async () => jsonResponse('  '));
     const { result } = renderHook(() => useVoiceInput({ onTranscript, recorderFactory }));
 
     await act(async () => { result.current.startListening(); await flush(); });
@@ -230,7 +247,7 @@ describe('useVoiceInput – Diktat wird beim Stoppen transkribiert', () => {
   it('exposes isTranscribing while the server call is pending', async () => {
     const onTranscript = vi.fn();
     let resolveFetch: (v: unknown) => void;
-    fetchMock.mockImplementationOnce(() => new Promise(r => { resolveFetch = r; }));
+    nextTranscribe(() => new Promise(r => { resolveFetch = r; }));
     const { result } = renderHook(() => useVoiceInput({ onTranscript, recorderFactory }));
 
     await act(async () => { result.current.startListening(); await flush(); });
@@ -244,10 +261,32 @@ describe('useVoiceInput – Diktat wird beim Stoppen transkribiert', () => {
     expect(onTranscript).toHaveBeenCalledWith('fertig');
   });
 
+  it('isTranscribing stands from the stop call on, before the samples are collected', async () => {
+    const onTranscript = vi.fn();
+    let resolveStop!: (v: PcmRecording) => void;
+    const { result } = renderHook(() => useVoiceInput({ onTranscript, recorderFactory }));
+
+    await act(async () => { result.current.startListening(); await flush(); });
+    // Der Fake-Recorder entsteht erst in startListening — den Stopp danach
+    // einhängen, sonst trifft der Mock ein altes Objekt.
+    fakeRecorder.stop.mockImplementationOnce(() => new Promise(r => { resolveStop = r; }));
+    await act(async () => { result.current.stopListening(); await flush(); });
+    // recorder.stop() hängt noch — das Flag steht trotzdem schon, sonst gäbe
+    // es einen Render ohne isListening UND ohne isTranscribing.
+    expect(result.current.isListening).toBe(false);
+    expect(result.current.isTranscribing).toBe(true);
+
+    await act(async () => { resolveStop({ samples: new Float32Array(0), sampleRate: 16000 }); await flush(); });
+    expect(result.current.isTranscribing).toBe(false);
+    // Nur das Vorwärmen beim Start, kein WAV.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/transcribe/warm');
+  });
+
   it('recovers when the transcription request fails', async () => {
     const onTranscript = vi.fn();
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    fetchMock.mockRejectedValueOnce(new Error('backend down'));
+    nextTranscribe(async () => { throw new Error('backend down'); });
     const { result } = renderHook(() => useVoiceInput({ onTranscript, recorderFactory }));
 
     await act(async () => { result.current.startListening(); await flush(); });
@@ -270,7 +309,7 @@ describe('useVoiceInput – Diktat wird beim Stoppen transkribiert', () => {
     await act(async () => { result.current.startListening(); await flush(); });
     await act(async () => { result.current.stopListening(); await flush(); });
 
-    fetchMock.mockResolvedValueOnce(jsonResponse('zweiter text'));
+    nextTranscribe(async () => jsonResponse('zweiter text'));
     await act(async () => { result.current.startListening(); await flush(); });
     await act(async () => { result.current.stopListening(); await flush(); });
 

@@ -64,6 +64,21 @@ function linkChatHighlight(chatId, color) {
     '2026-08-01T00:03:00.000Z', '2026-08-01T00:03:00.000Z', chatId);
 }
 
+// Links an HTML-page highlight of the given color to a branch chat (source
+// parity: the HTML page is the third door to one reading experience).
+function linkHtmlHighlight(chatId, color) {
+  db.prepare(
+    `INSERT INTO html_sources (id, title, html_path, extracted_text, sections_json, uploaded_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(`hs-${chatId}`, 'Attention page', '/tmp/page.html', 'eight heads', '[]', '2026-08-01T00:00:00.000Z');
+  db.prepare(
+    `INSERT INTO html_highlights
+       (id, html_source_id, chat_id, color, anchor_json, section, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(`hh-${chatId}`, `hs-${chatId}`, chatId, color, '{}', null,
+    '2026-08-01T00:03:00.000Z', '2026-08-01T00:03:00.000Z');
+}
+
 function nodeById(tree, id) {
   const walk = (chat) => {
     if (chat.id === id) return chat;
@@ -94,6 +109,13 @@ describe('GET /api/chats/tree — highlight kind per node', () => {
 
     const res = await request(app).get('/api/chats/tree');
     expect(nodeById(res.body, 'chat-branch').highlight_color).toBe('yellow');
+  });
+
+  it('carries the color of the HTML-page highlight a branch was opened from', async () => {
+    linkHtmlHighlight('chat-branch', 'blue');
+
+    const res = await request(app).get('/api/chats/tree');
+    expect(nodeById(res.body, 'chat-branch').highlight_color).toBe('blue');
   });
 
   it('carries the outcome line of a branch', async () => {

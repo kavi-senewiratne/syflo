@@ -29,6 +29,7 @@ import { api } from '../../api';
 import { useStrings } from '../../strings';
 import { CARD_ACTION_BTN, CARD_ACTION_BTN_DISABLEABLE, CARD_ACTION_LINK } from '../ChatArea/cardActionButton';
 import type { OllamaModelInfo, PullProgress, Recommendation, RecommendedModel, Settings } from '../../types';
+import { overflowTipFromText } from '../../overflowTip';
 
 const OLLAMA_DOWNLOAD_URL = 'https://ollama.com/download';
 
@@ -287,8 +288,8 @@ export function LocalLibrary({ ollamaModels, ollamaModelsLoading, onRefreshModel
                 {rec?.hardware.platform === 'linux' ? ` ${L.linuxOneLiner}` : ''}
               </p>
               {rec?.hardware.platform === 'linux' && (
-                <div className="flex items-center gap-2 rounded-md bg-gray-100 px-2 py-1.5 mb-2 text-[11.5px] font-mono text-gray-900">
-                  <span className="flex-1 truncate" data-testid="install-command">{LINUX_INSTALL_COMMAND}</span>
+                <div className="flex items-center gap-2 rounded-md bg-gray-100 px-2 py-1.5 mb-2 text-[11.5px] font-mono text-gray-900" {...overflowTipFromText({ wide: true })}>
+                  <span data-overflow-label="" className="flex-1 truncate" data-testid="install-command">{LINUX_INSTALL_COMMAND}</span>
                   <button
                     type="button"
                     onClick={copyCommand}
@@ -349,6 +350,7 @@ export function LocalLibrary({ ollamaModels, ollamaModelsLoading, onRefreshModel
                   aria-checked={selected}
                   onClick={() => onChange(row.name)}
                   data-testid={`library-row-${row.name}`}
+                  {...overflowTipFromText()}
                   className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
                 >
                   <span
@@ -358,7 +360,7 @@ export function LocalLibrary({ ollamaModels, ollamaModelsLoading, onRefreshModel
                   />
                   <span className="flex-1 min-w-0">
                     <span className="flex items-center gap-1.5 text-[13px] font-mono font-medium text-gray-900">
-                      <span className="truncate">{row.name}</span>
+                      <span data-overflow-label="" className="truncate">{row.name}</span>
                       {isRecommended && (
                         <span className="shrink-0 inline-flex items-center rounded-full border border-blue-200 px-1.5 py-px text-[10px] font-semibold text-blue-700 whitespace-nowrap font-sans">
                           {L.recommendedBadge}
@@ -407,11 +409,12 @@ export function LocalLibrary({ ollamaModels, ollamaModelsLoading, onRefreshModel
               key={m.name}
               className="flex items-center gap-2.5 px-3 py-2 border-b border-gray-50 last:border-b-0"
               data-testid={`library-row-${m.name}`}
+              {...overflowTipFromText()}
             >
               {/* The radio's place stays empty: nothing to choose before the download. */}
               <span className="shrink-0 w-3.5" />
               <div className="flex-1 min-w-0">
-                <div className="text-[13px] font-mono font-medium text-gray-900 truncate">{m.name}</div>
+                <div data-overflow-label="" className="text-[13px] font-mono font-medium text-gray-900 truncate">{m.name}</div>
                 <div className="text-[11px] text-gray-500">{m.label} · {L.downloadSize(m.downloadGb)} · {L.alsoFits}</div>
                 {pulls[m.name]?.error && (
                   <div className="mt-1 text-[11px] text-red-600">{L.downloadFailed(pulls[m.name].error!)}</div>
@@ -426,7 +429,7 @@ export function LocalLibrary({ ollamaModels, ollamaModelsLoading, onRefreshModel
       )}
 
       {ollamaModels.length === 0 && rec && !rec.ollamaReachable && (
-        <p className="mt-2 text-[11px] text-amber-700 leading-relaxed">{S.ollamaUnreachable}</p>
+        <p data-testid="ollama-unreachable" className="mt-2 text-[11px] text-amber-700 leading-relaxed">{S.ollamaUnreachable}</p>
       )}
       {removeError && (
         <p className="mt-2 text-[11px] text-red-600 leading-relaxed">{removeError}</p>

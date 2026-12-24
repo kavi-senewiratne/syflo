@@ -15,15 +15,16 @@
  */
 
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { SquarePen, GitBranch, ArrowLeft, Pencil, Trash2, FileText, PanelLeftClose, PanelLeftOpen, Settings as SettingsIcon, TvMinimalPlay, Code, MessageSquarePlus, Pin, PinOff, ChevronDown, ChevronRight, Clock, Folder, FolderPlus, MoreHorizontal } from 'lucide-react';
+import { Bookmark, SquarePen, GitBranch, StickyNote, ArrowLeft, Pencil, Trash2, FileText, PanelLeftClose, PanelLeftOpen, Settings as SettingsIcon, TvMinimalPlay, Code, MessageSquarePlus, Pin, PinOff, ChevronDown, ChevronRight, Clock, Folder, FolderPlus, MoreHorizontal } from 'lucide-react';
 import { ChatTree, QueuedClock, RenameInput, StreamingDots, type CollapseControl } from './ChatTree';
 import { groupChatsByDate } from './groupChatsByDate';
 import { MathText, hasMath, plainMathText } from '../MathText';
-import { overflowTip } from '../../overflowTip';
+import { overflowTip, overflowTipFromText } from '../../overflowTip';
 import { useStrings } from '../../strings';
 import { Logo } from '../Logo';
 import type { SettingsTab } from '../SettingsModal';
 import type { Category, Chat } from '../../types';
+import type { NoteGroup } from '../NotesPage/groupNotes';
 import type { ChatGroupLabel } from './groupChatsByDate';
 
 // Date sections of the history that start CLOSED — everything except Today and
@@ -100,8 +101,15 @@ interface Props {
   // Pins or unpins a ROOT chat (design/mockup-pinned-chats.html, variant A).
   // Pinned roots leave the date sections and gather in one section at the top.
   onTogglePin: (id: string, pinned: boolean) => void | Promise<void>;
-  viewMode: 'chat' | 'mindmap';
+  viewMode: 'chat' | 'mindmap' | 'notes';
   onToggleView: () => void;
+  // Notes view (design/mockup-notes.html §03, 2026-11-20): the head button
+  // switches the middle column to the all-notes page; the sidebar then lists
+  // the trees that carry notes, and a click scrolls the page to that tree.
+  onToggleNotes?: () => void;
+  noteGroups?: NoteGroup[];
+  activeNoteGroupId?: string | null;
+  onSelectNoteGroup?: (rootChatId: string) => void;
   // Öffnet das (App-eigene) Settings-Modal auf dem gewünschten Tab. Das
   // aktive Modell zeigt die Composer-Pille — die Sidebar hat keine
   // Modell-Box mehr (mockup-model-picker.html, Sektion 01).
@@ -118,6 +126,9 @@ interface Props {
   // Chats, deren Fragen in der Backend-Warteschlange warten — kleine Uhr
   // statt der Punkte (FIFO über alle Chats, ein Ollama-Slot).
   queuedChatIds?: Set<string>;
+  // Roots whose tree holds a bookmark (ADR-0022): a filled symbol on the
+  // row, and the tree listed in its own section on top.
+  bookmarkedRootIds?: Set<string>;
   // Collapse state of the chat tree, owned by App so the keyboard's ←
   // can collapse a node before the key overflows (ADR-0011).
   collapse?: CollapseControl;
@@ -130,9 +141,14 @@ function subtreeStreams(chat: Chat, ids?: Set<string>): boolean {
   return (chat.children ?? []).some(c => subtreeStreams(c, ids));
 }
 
-export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onRenameCategory, onDeleteCategory, onToggleCategoryCollapsed, onMoveChatToCategory, onSelect, onNewChat, onDelete, onRename, onTogglePin, viewMode, onToggleView, onOpenSettings, onOpenFeedback, collapsed, onToggleCollapsed, streamingChatIds, queuedChatIds, collapse }: Props) {
+export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onRenameCategory, onDeleteCategory, onToggleCategoryCollapsed, onMoveChatToCategory, onSelect, onNewChat, onDelete, onRename, onTogglePin, viewMode, onToggleView,
+  onToggleNotes,
+  noteGroups = [],
+  activeNoteGroupId = null,
+  onSelectNoteGroup, onOpenSettings, onOpenFeedback, collapsed, onToggleCollapsed, streamingChatIds, queuedChatIds, bookmarkedRootIds, collapse }: Props) {
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
   const S = useStrings().sidebar;
+  const B = useStrings().bookmark;
   const [expandedRootId, setExpandedRootId] = useState<string | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [pendingDeleteCategoryId, setPendingDeleteCategoryId] = useState<string | null>(null);
@@ -141,6 +157,10 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
   const [renamingCategoryId, setRenamingCategoryId] = useState<string | null>(null);
   const [categoryMenu, setCategoryMenu] = useState<CategoryMenuState | null>(null);
   const [dropCategoryId, setDropCategoryId] = useState<string | null>(null);
+  // The "New category" row is a drop target too; it has no category id, so it
+  // borrows this sentinel for the drop ring. A category id is a UUID and can
+  // never collide with it.
+  const NEW_CATEGORY_DROP = 'new-category';
   // Which parent a not-yet-named category is being created under. `undefined`
   // means nothing is being created; `null` means a top-level one.
   const [creatingUnder, setCreatingUnder] = useState<string | null | undefined>(undefined);
@@ -216,12 +236,17 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
   // A chat whose category_id points at a category that no longer exists is not
   // filed at all — it falls through to pinning and then to the date sections,
   // rather than disappearing.
-  const [pinnedRoots, categorisedRoots, datedRoots] = useMemo(() => {
+  const [bookmarkedRoots, pinnedRoots, categorisedRoots, datedRoots] = useMemo(() => {
     const known = new Set(categories.map(c => c.id));
     const byCategory = new Map<string, Chat[]>();
     const unfiled: Chat[] = [];
+    // A bookmarked tree stands in its own section (mockup-resume §05: the
+    // row that says "pick up here") and nowhere else — one row per tree.
+    const bookmarked: Chat[] = [];
     for (const c of chats) {
-      if (c.category_id && known.has(c.category_id)) {
+      if (bookmarkedRootIds?.has(c.id)) {
+        bookmarked.push(c);
+      } else if (c.category_id && known.has(c.category_id)) {
         const bucket = byCategory.get(c.category_id);
         if (bucket) bucket.push(c); else byCategory.set(c.category_id, [c]);
       } else {
@@ -230,8 +255,8 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
     }
     const pinned = unfiled.filter(c => !!c.pinned_at)
       .sort((a, b) => (b.pinned_at ?? '').localeCompare(a.pinned_at ?? ''));
-    return [pinned, byCategory, unfiled.filter(c => !c.pinned_at)];
-  }, [chats, categories]);
+    return [bookmarked, pinned, byCategory, unfiled.filter(c => !c.pinned_at)];
+  }, [chats, categories, bookmarkedRootIds]);
 
   // Parents in their stored order, each with its subcategories. One pass, so a
   // category with no parent that is referenced as a parent still only appears
@@ -352,7 +377,7 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
     key: string,
     label: string,
     opts: {
-      testId: string; icon?: React.ReactNode; count?: number; first?: boolean;
+      testId: string; icon?: React.ReactNode; count?: number;
       // A heading that heads other headings (the timeline parent) is drawn one
       // step darker. At 11 px gray-400 the only thing separating parent from
       // child would otherwise be 18 px of white, which is not a rank
@@ -377,7 +402,7 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
         aria-expanded={!isClosed}
         className={`w-full flex items-center gap-1.5 text-[11px] font-medium pr-2.5 pb-1 uppercase tracking-wider transition-colors ${
           opts.parent ? 'text-gray-500 hover:text-gray-700' : 'text-gray-400 hover:text-gray-600'
-        } pl-2.5 ${opts.first ? 'pt-2' : opts.nested ? 'pt-3' : 'pt-5'}`}
+        } pl-2.5 ${opts.nested ? 'pt-3' : 'pt-5'}`}
       >
         <ChevronDown size={11} className={`shrink-0 transition-transform ${isClosed ? '-rotate-90' : ''}`} />
         {/* No reserved slot (user, 2026-08-16, on seeing it): an EMPTY box
@@ -410,6 +435,45 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
       if (chatId) void onMoveChatToCategory(chatId, categoryId);
     },
   });
+
+  // The "New category" row — the one visible way in (user decision 2026-11-30,
+  // design/mockup-new-category.html, variant A1). It is the FIRST thing in the
+  // list, under the header and above the pinned section, so it is there with
+  // no chats at all and with no timeline (everything pinned or filed) — the
+  // two states in which a plus on some heading would have had nowhere to sit.
+  // It is an action, not a heading: 12 px normal case, no chevron. Clicking it
+  // opens the naming field at the END of the categories, where the new one
+  // will live (A1; the row itself stays put). Dropping a chat on it is the
+  // "Move to category → New category…" gesture in one move: name it, and the
+  // chat follows the category into existence.
+  const renderNewCategoryRow = () => {
+    const isDropTarget = dropCategoryId === NEW_CATEGORY_DROP;
+    return (
+      <button
+        type="button"
+        data-testid="new-category-row"
+        data-focus-item="sidebar-new-category"
+        onClick={() => { setChatAwaitingCategory(null); setCreatingUnder(null); }}
+        onDragOver={e => { e.preventDefault(); setDropCategoryId(NEW_CATEGORY_DROP); }}
+        onDragLeave={() => setDropCategoryId(prev => (prev === NEW_CATEGORY_DROP ? null : prev))}
+        onDrop={e => {
+          e.preventDefault();
+          const chatId = e.dataTransfer.getData('text/plain');
+          setDropCategoryId(null);
+          setChatAwaitingCategory(chatId || null);
+          setCreatingUnder(null);
+        }}
+        className={`w-full flex items-center gap-1.5 pl-2.5 pr-2.5 py-1 rounded-md text-xs text-left transition-colors ${
+          isDropTarget
+            ? 'text-blue-700 ring-1 ring-inset ring-blue-400'
+            : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
+        }`}
+      >
+        <FolderPlus size={12} className="shrink-0" />
+        <span className="truncate">{S.newCategory}</span>
+      </button>
+    );
+  };
 
   // Naming a category finishes the gesture that started it. From the chat
   // menu that gesture was "move this chat", so the chat follows the category
@@ -526,12 +590,13 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
                         setCategoryMenu({ categoryId: sub.id, x: e.clientX, y: e.clientY });
                       }}
                       {...dropTarget(sub.id)}
+                      {...overflowTipFromText()}
                       className={`w-full flex items-center gap-1.5 text-[11px] font-medium pl-2.5 pr-2.5 py-0.5 mt-3 mb-0.5 uppercase tracking-wider transition-colors ${
                         dropCategoryId === sub.id ? 'text-blue-700' : 'text-gray-400 hover:text-gray-600'
                       }`}
                     >
                       <ChevronDown size={11} className={`shrink-0 transition-transform ${subClosed ? '-rotate-90' : ''}`} />
-                      <span className="truncate">{sub.name}</span>
+                      <span data-overflow-label="" className="truncate">{sub.name}</span>
                       {subClosed && (
                         <span className="ml-auto text-[10px] text-gray-300 tracking-normal tabular-nums">
                           {subChats.length}
@@ -617,6 +682,10 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
         ) : (
           <span data-overflow-label="" className={`flex-1 text-[13px] ${hasMath(chat.title) ? 'syflo-math-fade' : 'truncate'}`}><MathText text={chat.title} /></span>
         )}
+        {/* Bookmark (ADR-0022): the tree holds the learner's place. */}
+        {!isRenaming && bookmarkedRootIds?.has(chat.id) && (
+          <Bookmark size={12} className="shrink-0 fill-current text-blue-600" data-testid="root-list-bookmark" aria-hidden="true" />
+        )}
         {/* Laufende Antwort (Punkte) oder wartende Frage (Uhr)
             in diesem Baum (Root oder Kind) */}
         {!isRenaming && subtreeStreams(chat, streamingChatIds) && <StreamingDots />}
@@ -672,6 +741,9 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
         data-focus-region="sidebar"
         className="syflo-sidebar w-12 bg-white border-r border-gray-200 flex flex-col items-center py-5 shrink-0"
       >
+        {/* The mark stays on the rail (user request 2026-11-20): the app
+            keeps its face when the list folds away. */}
+        <Logo markOnly className="mb-3" />
         <button
           onClick={onToggleCollapsed}
           data-focus-item="rail-expand"
@@ -681,12 +753,45 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
         >
           <PanelLeftOpen size={18} />
         </button>
+        {/* Same four doors as the head, in the same order (user report
+            2026-11-20: the rail had no mind-map toggle). */}
+        {activeChatId && (
+          <button
+            onClick={onToggleView}
+            data-focus-item="rail-mindmap"
+            data-tip={viewMode === 'mindmap' ? S.switchToChat : S.switchToMindMap} data-tip-below=""
+            aria-label={viewMode === 'mindmap' ? S.switchToChat : S.switchToMindMap}
+            className={`mt-2 p-2 rounded-lg transition-colors ${
+              viewMode === 'mindmap'
+                ? 'text-blue-600 bg-blue-50'
+                : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100'
+            }`}
+          >
+            <GitBranch size={16} />
+          </button>
+        )}
+        {onToggleNotes && (
+          <button
+            onClick={onToggleNotes}
+            data-focus-item="rail-notes"
+            data-tip={viewMode === 'notes' ? S.switchNotesToChat : S.switchToNotes} data-tip-below=""
+            aria-label={viewMode === 'notes' ? S.switchNotesToChat : S.switchToNotes}
+            aria-pressed={viewMode === 'notes'}
+            className={`mt-1 p-2 rounded-lg transition-colors ${
+              viewMode === 'notes'
+                ? 'text-blue-600 bg-blue-50'
+                : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100'
+            }`}
+          >
+            <StickyNote size={16} />
+          </button>
+        )}
         <button
           onClick={onNewChat}
           data-focus-item="rail-new-chat"
           data-tip={S.newChat} data-tip-below=""
           aria-label={S.newChat}
-          className="mt-2 p-2 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+          className="mt-1 p-2 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
         >
           <SquarePen size={16} />
         </button>
@@ -719,14 +824,14 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
       {/* Top bar: app name + action icons */}
       <div className="flex items-center justify-between px-5 py-5 border-b border-gray-100">
         <Logo />
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-0.5">
           {/* Collapse the sidebar to a slim rail */}
           <button
             onClick={onToggleCollapsed}
             data-focus-item="sidebar-collapse"
             data-tip={S.collapse} data-tip-below=""
             aria-label={S.collapse}
-            className="p-2 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+            className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
           >
             <PanelLeftClose size={16} />
           </button>
@@ -738,7 +843,7 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
               data-focus-item="sidebar-mindmap"
               data-tip={viewMode === 'chat' ? S.switchToMindMap : S.switchToChat} data-tip-below=""
               aria-label={viewMode === 'chat' ? S.switchToMindMap : S.switchToChat}
-              className={`p-2 rounded-lg transition-colors ${
+              className={`p-1.5 rounded-lg transition-colors ${
                 viewMode === 'mindmap'
                   ? 'text-blue-600 bg-blue-50'
                   : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100'
@@ -748,12 +853,31 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
             </button>
           )}
 
+          {/* Notes toggle (mockup-notes.html §03): always there — notes can
+              exist without an open chat. */}
+          {onToggleNotes && (
+            <button
+              onClick={onToggleNotes}
+              data-focus-item="sidebar-notes"
+              data-testid="sidebar-notes-toggle"
+              data-tip={viewMode === 'notes' ? S.switchNotesToChat : S.switchToNotes} data-tip-below=""
+              aria-label={viewMode === 'notes' ? S.switchNotesToChat : S.switchToNotes}
+              aria-pressed={viewMode === 'notes'}
+              className={`p-1.5 rounded-lg transition-colors ${
+                viewMode === 'notes'
+                  ? 'text-blue-600 bg-blue-50'
+                  : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100'
+              }`}
+            >
+              <StickyNote size={16} />
+            </button>
+          )}
+
           {/* No new-category button here (user decision 2026-08-16): the header
               had three icons and the folder-plus was the one nobody reached for.
-              Creating a category lives in a chat's right-click menu, under
-              "Move to category" → "New category…", which is also where the
-              user already is when the wish arises. With no chats at all there
-              is no way in — and nothing to file either. */}
+              Since 2026-11-30 the way in is the "New category" row at the top
+              of the list below (renderNewCategoryRow); a chat's right-click
+              menu keeps its "Move to category" → "New category…" as well. */}
 
           {/* New chat button */}
           <button
@@ -761,7 +885,7 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
             data-focus-item="sidebar-new-chat"
             data-tip={S.newChat} data-tip-below=""
             aria-label={S.newChat}
-            className="p-2 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+            className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
           >
             <SquarePen size={16} />
           </button>
@@ -846,6 +970,8 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
                   <button
                     data-testid={`move-target-${category.id}`}
                     onClick={() => { void onMoveChatToCategory(contextMenu.chatId, category.id); closeChatMenu(); }}
+                    data-overflow-label=""
+                    {...overflowTipFromText()}
                     className="w-full text-left px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 truncate"
                   >
                     {subcategories.length > 0 ? S.categoryItself(category.name) : category.name}
@@ -855,6 +981,8 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
                       key={sub.id}
                       data-testid={`move-target-${sub.id}`}
                       onClick={() => { void onMoveChatToCategory(contextMenu.chatId, sub.id); closeChatMenu(); }}
+                      data-overflow-label=""
+                      {...overflowTipFromText()}
                       className="w-full text-left pl-7 pr-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 truncate"
                     >
                       {sub.name}
@@ -962,8 +1090,13 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
                   turned unreadable with a long or messy chat title (2026-08-29).
                   design/mockup-delete-confirm-restructure.html, variant A: the
                   subject gets its own clamped card, the consequence its own line. */}
-              <div className="bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 mb-3">
-                <p className="text-sm text-gray-700 leading-snug line-clamp-2">
+              <div
+                className="bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 mb-3"
+                {...overflowTip(plainMathText(pendingDeleteChat
+                  ? S.deleteChatSubject(pendingDeleteChat.title)
+                  : S.deleteCategorySubject(pendingDeleteCategory!.name)), { wide: true })}
+              >
+                <p data-overflow-label="" className="text-sm text-gray-700 leading-snug line-clamp-2">
                   <MathText text={pendingDeleteChat
                     ? S.deleteChatSubject(pendingDeleteChat.title)
                     : S.deleteCategorySubject(pendingDeleteCategory!.name)} />
@@ -1001,8 +1134,67 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
         </div>
       )}
 
-      {/* Scrollable chat list */}
+      {/* Notes mode (mockup-notes.html §03): the trees that carry notes,
+          with a count — a click scrolls the page in the middle to that tree. */}
+      {viewMode === 'notes' ? (
+        <div className="flex-1 overflow-y-auto px-3 pb-6 pt-3" data-testid="sidebar-note-groups">
+          {/* The way back to the chat list — the same row the expanded tree
+              offers (user request 2026-11-20: "like the other views"). */}
+          <button
+            type="button"
+            data-focus-item="sidebar-notes-all-chats"
+            data-testid="sidebar-notes-all-chats"
+            onClick={onToggleNotes}
+            className="flex items-center gap-1.5 text-xs text-gray-500 hover:text-gray-900 px-2.5 py-1.5 mb-2 rounded-md hover:bg-gray-100 transition-colors w-full"
+          >
+            <ArrowLeft size={13} />
+            {S.allChats}
+          </button>
+          <p className="px-2 pb-2 text-[10.5px] font-semibold uppercase tracking-wider text-gray-400">
+            {S.notesHeading} · {noteGroups.reduce((n, g) => n + g.items.length, 0)}
+          </p>
+          {noteGroups.length === 0 && (
+            <p className="px-2 text-xs leading-relaxed text-gray-400">{S.noNotes}</p>
+          )}
+          <div className="flex flex-col gap-0.5">
+            {noteGroups.map((g) => (
+              <button
+                key={g.rootChatId}
+                type="button"
+                data-focus-item={`note-group-${g.rootChatId}`}
+                data-testid={`sidebar-note-group-${g.rootChatId}`}
+                aria-pressed={activeNoteGroupId === g.rootChatId}
+                onClick={() => onSelectNoteGroup?.(g.rootChatId)}
+                {...overflowTip(plainMathText(g.title))}
+                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors ${
+                  activeNoteGroupId === g.rootChatId
+                    ? 'bg-blue-50 font-medium text-blue-700'
+                    : 'text-gray-700 hover:bg-gray-100'
+                }`}
+              >
+                {g.kind === 'pdf' ? (
+                  <FileText size={12} className={`shrink-0 ${activeNoteGroupId === g.rootChatId ? 'text-blue-400' : 'text-gray-400'}`} />
+                ) : g.kind === 'video' ? (
+                  <TvMinimalPlay size={12} className={`shrink-0 ${activeNoteGroupId === g.rootChatId ? 'text-blue-400' : 'text-gray-400'}`} />
+                ) : g.kind === 'html' ? (
+                  <Code size={12} className={`shrink-0 ${activeNoteGroupId === g.rootChatId ? 'text-blue-400' : 'text-gray-400'}`} />
+                ) : (
+                  <MessageSquarePlus size={12} className={`shrink-0 ${activeNoteGroupId === g.rootChatId ? 'text-blue-400' : 'text-gray-400'}`} />
+                )}
+                <span data-overflow-label="" className={`min-w-0 flex-1 ${hasMath(g.title) ? 'syflo-math-fade' : 'truncate'}`}>
+                  <MathText text={g.title} />
+                </span>
+                <span className={`text-[11px] ${activeNoteGroupId === g.rootChatId ? 'text-blue-400' : 'text-gray-400'}`}>
+                  {g.items.length}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : (
       <div className="flex-1 overflow-y-auto px-2 pb-6 pt-2">
+        {/* The expanded tree has no category list, so no way to add to it. */}
+        {!expandedRoot && renderNewCategoryRow()}
         {/* "No chats yet" only while there is genuinely nothing to show. A
             user who has made a category but not yet filed anything must see
             the category — otherwise the sidebar denies work they just did. */}
@@ -1042,6 +1234,19 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
           // remaining root chats grouped into relative date sections ("Today",
           // "Yesterday", …) by created_at; children stay hidden.
           <>
+            {bookmarkedRoots.length > 0 && (
+              <div data-testid="bookmarks-section">
+                {renderSectionHeading('bookmarks', B.sidebarSection, {
+                  testId: 'bookmarks-group-label',
+                  icon: <Bookmark size={11} />,
+                  count: bookmarkedRoots.length,
+                  parent: true,
+                })}
+                {!closedSections.has('bookmarks') && (
+                  <div className="space-y-0.5">{bookmarkedRoots.map(c => renderRootRow(c))}</div>
+                )}
+              </div>
+            )}
             {pinnedRoots.length > 0 && (
               <div>
                 {/* Das Pin-Symbol ist zurück (Nutzerentscheid 2026-08-16): die
@@ -1054,7 +1259,6 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
                   testId: 'pinned-group-label',
                   icon: <Pin size={11} />,
                   count: pinnedRoots.length,
-                  first: true,
                   // Same rank as the timeline parent and the categories: a
                   // top-level section with a symbol, so the same gray-500
                   // (user, 2026-08-16). gray-400 is reserved for the level
@@ -1107,7 +1311,6 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
                   icon: <Clock size={11} />,
                   count: datedRoots.length,
                   parent: true,
-                  first: pinnedRoots.length === 0 && categories.length === 0,
                 })}
                 {/* Closing the parent HIDES the date sections; it does not
                     reset them. Each keeps its own key in closedSections, so a
@@ -1135,6 +1338,7 @@ export function Sidebar({ chats, activeChatId, categories, onCreateCategory, onR
           </>
         )}
       </div>
+      )}
 
       {/* Footer: nur noch das Zahnrad (mockup-model-picker.html, Sektion 01) —
           das aktive Modell zeigt die Composer-Pille, der Provider-Status lebt

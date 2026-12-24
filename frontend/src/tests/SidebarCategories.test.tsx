@@ -340,14 +340,91 @@ describe('the category’s own menu', () => {
   });
 });
 
+describe('the "New category" row at the top of the list', () => {
+  // design/mockup-new-category.html, variant A1 (user decision 2026-11-30):
+  // the one always-visible way in. It heads the list, above the pinned
+  // section, so it is there in every state a plus on a heading would miss.
+  const before = (a: HTMLElement, b: HTMLElement) =>
+    !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it('is the first thing in the list, above the pinned section', () => {
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Pinned one', { pinned_at: now }), chat('2', 'Dated one')]} />);
+    const row = screen.getByTestId('new-category-row');
+    expect(row).toHaveTextContent('New category');
+    expect(before(row, screen.getByTestId('pinned-group-label'))).toBe(true);
+  });
+
+  it('is there with no chats at all, above "No chats yet"', () => {
+    render(<Sidebar {...baseProps} />);
+    expect(before(screen.getByTestId('new-category-row'), screen.getByText('No chats yet'))).toBe(true);
+  });
+
+  it('is there with no timeline — everything pinned or filed', () => {
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Pinned one', { pinned_at: now })]} />);
+    expect(screen.getByTestId('new-category-row')).toBeInTheDocument();
+    expect(screen.queryByTestId('timeline-group-label')).toBeNull();
+  });
+
+  it('is an action, not a heading: 12 px normal case with the folder-plus, no chevron', () => {
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Dated one')]} />);
+    const row = screen.getByTestId('new-category-row');
+    expect(row.tagName).toBe('BUTTON');
+    expect(row.className).toContain('text-xs');
+    expect(row.className).not.toContain('uppercase');
+    expect(row.getAttribute('data-focus-item')).toBe('sidebar-new-category');
+  });
+
+  it('opens the naming field at the end of the categories and keeps the row (A1)', () => {
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Dated one')]} categories={[category('c1', 'Robotics')]} />);
+    fireEvent.click(screen.getByTestId('new-category-row'));
+    const input = screen.getByPlaceholderText('Category name');
+    expect(before(screen.getByTestId('category-label-c1'), input)).toBe(true);
+    expect(screen.getByTestId('new-category-row')).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: 'Reading list' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(handlers.onCreateCategory).toHaveBeenCalledWith('Reading list', null);
+    expect(handlers.onMoveChatToCategory).not.toHaveBeenCalled();
+  });
+
+  it('creates nothing when the name is abandoned with Escape', () => {
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Dated one')]} />);
+    fireEvent.click(screen.getByTestId('new-category-row'));
+    fireEvent.keyDown(screen.getByPlaceholderText('Category name'), { key: 'Escape' });
+    expect(screen.queryByPlaceholderText('Category name')).toBeNull();
+    expect(handlers.onCreateCategory).not.toHaveBeenCalled();
+  });
+
+  it('files a chat dropped on it into the category that is then named', async () => {
+    handlers.onCreateCategory.mockResolvedValue(category('new', 'Reading list'));
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Dated one')]} />);
+    const row = screen.getByTestId('new-category-row');
+    const dataTransfer = { getData: () => '1', setData: vi.fn() };
+    fireEvent.dragOver(row, { dataTransfer });
+    expect(row.className).toContain('ring-blue-400');
+    fireEvent.drop(row, { dataTransfer });
+    const input = screen.getByPlaceholderText('Category name');
+    fireEvent.change(input, { target: { value: 'Reading list' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(handlers.onMoveChatToCategory).toHaveBeenCalledWith('1', 'new'));
+  });
+
+  it('is absent inside an expanded tree — there is no category list there', () => {
+    render(<Sidebar {...baseProps} chats={[chat('1', 'Root', { children: [chat('2', 'Branch', { parent_id: '1' })] })]} />);
+    fireEvent.click(screen.getByText('Root'));
+    expect(screen.getByText('All chats')).toBeInTheDocument();
+    expect(screen.queryByTestId('new-category-row')).toBeNull();
+  });
+});
+
 describe('creating a category', () => {
-  // The header's folder-plus was removed on 2026-08-16 — creating a category
-  // now starts where the wish arises, in a chat's own right-click menu.
+  // The header's folder-plus was removed on 2026-08-16; since 2026-11-30 the
+  // "New category" row at the top is the visible way in, and a chat's own
+  // right-click menu keeps this second path for the filing gesture.
   it('names a fresh category in place, started from a chat’s menu', () => {
     render(<Sidebar {...baseProps} chats={[chat('1', 'SearXNG rate limits')]} />);
     fireEvent.contextMenu(screen.getByText('SearXNG rate limits'));
     fireEvent.click(screen.getByText('Move to category'));
-    fireEvent.click(screen.getByText(/New category/));
+    fireEvent.click(screen.getByText('New category…'));
 
     const input = screen.getByPlaceholderText('Category name');
     fireEvent.change(input, { target: { value: 'Reading list' } });
@@ -363,7 +440,7 @@ describe('creating a category', () => {
     render(<Sidebar {...baseProps} chats={[chat('1', 'SearXNG rate limits')]} />);
     fireEvent.contextMenu(screen.getByText('SearXNG rate limits'));
     fireEvent.click(screen.getByText('Move to category'));
-    fireEvent.click(screen.getByText(/New category/));
+    fireEvent.click(screen.getByText('New category…'));
 
     const input = screen.getByPlaceholderText('Category name');
     fireEvent.change(input, { target: { value: 'Reading list' } });
@@ -378,7 +455,7 @@ describe('creating a category', () => {
     render(<Sidebar {...baseProps} chats={[chat('1', 'SearXNG rate limits')]} />);
     fireEvent.contextMenu(screen.getByText('SearXNG rate limits'));
     fireEvent.click(screen.getByText('Move to category'));
-    fireEvent.click(screen.getByText(/New category/));
+    fireEvent.click(screen.getByText('New category…'));
     fireEvent.keyDown(screen.getByPlaceholderText('Category name'), { key: 'Escape' });
 
     expect(handlers.onCreateCategory).not.toHaveBeenCalled();

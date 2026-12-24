@@ -164,6 +164,13 @@ describe('HtmlPane', () => {
     expect(onSelection).not.toHaveBeenCalled();
   });
 
+  it('passes a mousedown in the page on as onPointerDown', async () => {
+    const onPointerDown = vi.fn();
+    const { frame } = await renderPane(baseProps({ onPointerDown }));
+    fromPage(frame, { type: 'pointer-down' });
+    expect(onPointerDown).toHaveBeenCalledTimes(1);
+  });
+
   it('reports a selection in PAGE coordinates (iframe offset added) with its section', async () => {
     const onSelection = vi.fn();
     const { frame } = await renderPane(baseProps({ onSelection }));
@@ -279,9 +286,90 @@ describe('HtmlPane', () => {
     fromPage(frame, { type: 'ready' });
     post.mockClear();
     act(() => ref.current!.scrollToHighlight('k1'));
-    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'scroll-to-anchor', anchor: highlight.anchor }), ORIGIN);
+    expect(post).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'jump-to-anchor', anchor: highlight.anchor, id: expect.any(String) }),
+      ORIGIN,
+    );
     act(() => ref.current!.clearSelection());
     expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'clear-selection' }), ORIGIN);
+  });
+
+  // The PDF's gesture for the HTML page: the page reports the quote's boxes
+  // once it stands still, and the pane draws the halo over the frame — in
+  // page coordinates, inside the frame's viewport (border excluded).
+  it('glows over the frame on the boxes the bridge reports for the jump in flight', async () => {
+    const { ref, frame, post } = await renderPane(baseProps({ highlights: [highlight] }));
+    fromPage(frame, { type: 'ready' });
+    act(() => ref.current!.scrollToHighlight('k1'));
+    const sent = post.mock.calls.map((c) => c[0]).find((m) => m.type === 'jump-to-anchor');
+    // A stale answer (another id) must not glow.
+    fromPage(frame, { type: 'anchor-in-view', id: 'jump-stale', rects: [{ left: 10, top: 20, width: 100, height: 16 }] });
+    expect(document.querySelector('[data-syflo-flash-glow]')).toBeNull();
+    fromPage(frame, { type: 'anchor-in-view', id: sent.id, rects: [{ left: 10, top: 20, width: 100, height: 16 }] });
+    const layer = document.querySelector('[data-syflo-flash-glow]') as HTMLElement;
+    expect(layer).not.toBeNull();
+    expect(layer.getAttribute('data-syflo-flash-glow')).toBe('yellow');
+    // White paper in every theme — the pinned pair PdfView uses.
+    expect(layer.style.getPropertyValue('--syflo-flash-blend')).toBe('multiply');
+    expect(layer.style.getPropertyValue('--syflo-flash-fill')).toBe('#ffffff');
+    const box = layer.querySelector('.syflo-hl-flash-group > div') as HTMLElement;
+    // frame at (300, 60) + 1px border (jsdom: clientLeft 0) + box (10, 20)
+    expect(box.style.left).toBe('10px');
+    expect(box.style.top).toBe('20px');
+    expect(box.style.width).toBe('100px');
+    expect(layer.querySelector('.syflo-hl-flash-lift > div')).not.toBeNull();
+    layer.remove();
+  });
+
+  // The page scrolls while the halo runs: the bridge reports the boxes again
+  // (`anchor-rects`) and the halo moves with the text, not with the screen
+  // (user report 2026-12-15). A report for another jump is ignored.
+  it('moves the halo to the boxes the bridge reports while the page scrolls under it', async () => {
+    const { ref, frame, post } = await renderPane(baseProps({ highlights: [highlight] }));
+    fromPage(frame, { type: 'ready' });
+    act(() => ref.current!.scrollToHighlight('k1'));
+    const sent = post.mock.calls.map((c) => c[0]).find((m) => m.type === 'jump-to-anchor');
+    fromPage(frame, { type: 'anchor-in-view', id: sent.id, rects: [{ left: 10, top: 20, width: 100, height: 16 }] });
+    const layer = document.querySelector('[data-syflo-flash-glow]') as HTMLElement;
+    const box = () => layer.querySelector('.syflo-hl-flash-group > div') as HTMLElement;
+    expect(box().style.top).toBe('20px');
+    const frameLater = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+    fromPage(frame, { type: 'anchor-rects', id: 'jump-other', rects: [{ left: 10, top: 500, width: 100, height: 16 }] });
+    await frameLater();
+    expect(box().style.top).toBe('20px');
+    fromPage(frame, { type: 'anchor-rects', id: sent.id, rects: [{ left: 10, top: 2, width: 100, height: 16 }] });
+    await frameLater();
+    expect(box().style.top).toBe('2px');
+    // Scrolled out of the viewport: the bridge sends no boxes, the halo has none.
+    fromPage(frame, { type: 'anchor-rects', id: sent.id, rects: [] });
+    await frameLater();
+    expect(layer.querySelector('.syflo-hl-flash-group > div')).toBeNull();
+    layer.remove();
+  });
+
+  it('draws the thread from the clicked quote first and glows only when it has landed', async () => {
+    const { ref, frame, post } = await renderPane(baseProps({ highlights: [highlight] }));
+    fromPage(frame, { type: 'ready' });
+    // Fake timers only from here: the render above waits on real ones.
+    vi.useFakeTimers();
+    try {
+      const from = document.createElement('a');
+      from.getBoundingClientRect = () => ({ left: 1000, top: 100, right: 1200, bottom: 120, width: 200, height: 20, x: 1000, y: 100, toJSON() {} });
+      document.body.appendChild(from);
+      act(() => ref.current!.scrollToHighlight('k1', { from }));
+      const sent = post.mock.calls.map((c) => c[0]).find((m) => m.type === 'jump-to-anchor');
+      fromPage(frame, { type: 'anchor-in-view', id: sent.id, rects: [{ left: 10, top: 20, width: 100, height: 16 }] });
+      expect(document.querySelector('[data-syflo-jump-thread]')).not.toBeNull();
+      expect(document.querySelector('[data-syflo-flash-glow]')).toBeNull();
+      act(() => { vi.advanceTimersByTime(700 + 150 + 10); });
+      expect(document.querySelector('[data-syflo-flash-glow]')).not.toBeNull();
+      act(() => { vi.advanceTimersByTime(3000); });
+      expect(document.querySelector('[data-syflo-jump-thread]')).toBeNull();
+      expect(document.querySelector('[data-syflo-flash-glow]')).toBeNull();
+      from.remove();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('holds a scroll requested before ready until the bridge is up', async () => {
@@ -289,7 +377,7 @@ describe('HtmlPane', () => {
     act(() => ref.current!.scrollToHighlight('k1'));
     expect(post).not.toHaveBeenCalled();
     fromPage(frame, { type: 'ready' });
-    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'scroll-to-anchor' }), ORIGIN);
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'jump-to-anchor' }), ORIGIN);
   });
 
   it('says so when the embed descriptor cannot be fetched', async () => {

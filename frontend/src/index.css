@@ -26,9 +26,15 @@ html, body, #root {
   overflow: hidden;
 }
 
+:root {
+  /* The theme's UI font as a variable, for the few surfaces that sit under a
+     foreign font context (the bookmark mark on a pdf.js page, ADR-0022) and
+     must still follow the theme. Each theme block below overrides it. */
+  --syflo-font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+}
 body {
   /* Use the native system font on each platform for a familiar, polished feel */
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  font-family: var(--syflo-font-ui);
   /* Themed via the --color-* variables below so page background/text follow the theme */
   background: var(--color-white);
   color: var(--color-gray-900);
@@ -58,12 +64,6 @@ body {
   --syflo-hl-pink: #FBCFE8;
   --syflo-hl-orange: #FED7AA;
   --syflo-hl-ink: #0F172A;
-  /* Schriftfarbe im Flash-Höhepunkt. Standard = die Ruhe-Tinte, damit sich in
-     den hellen Themes NICHTS an der Schrift bewegt — dort trägt allein die
-     aufgehellte Fläche den Puls. Dunkle Themes übersteuern das: dort wird die
-     Fläche hell, und eine helle Schrift darauf verschwände (gemessen 14.08.2026
-     auf Matrix: Kontrast 1,97:1 → 1,08:1). */
-  --syflo-flash-ink: var(--syflo-hl-ink);
 }
 ::highlight(syflo-chat-hl-yellow) { background-color: var(--syflo-hl-yellow); color: var(--syflo-hl-ink); }
 ::highlight(syflo-chat-hl-green)  { background-color: var(--syflo-hl-green);  color: var(--syflo-hl-ink); }
@@ -172,6 +172,19 @@ body {
   overflow-y: hidden;
   padding: 0.25rem 0;
   margin: 0.5rem 0;
+}
+/* The display box hugs its formula (user report 2026-11-20: a highlighted
+   display formula was a band across the WHOLE chat column, with the
+   linked-chat bar running edge to edge). KaTeX makes `.katex-display > .katex`
+   a full-width block, so the element-painted highlight (data-syflo-hl, see
+   below) covered the column, not the formula. fit-content shrinks the box to
+   the formula; auto margins keep it centred; max-width none lets a formula
+   wider than the column keep its full box (the wrapper above scrolls it), so
+   the mark covers every glyph instead of stopping at the column edge. */
+.prose .katex-display > .katex {
+  width: fit-content;
+  max-width: none;
+  margin: 0 auto;
 }
 
 /*
@@ -334,7 +347,13 @@ body {
    offset -1px), and a background is clipped to the box while an absolute
    child may overhang it. The distance from the box bottom down to the line
    is measured in JS and handed over as --syflo-hl-underline-bottom
-   (chat/highlightAnchors.ts) — a negative value means "below the box". */
+   (chat/highlightAnchors.ts) — a negative value means "below the box".
+   A formula on its own line (display formula, wide inline formula) has no
+   prose baseline to meet, and the probe gives a different number on every
+   visit (2026-11-21). Its bar sits flush under the wash instead — the row
+   right below the mark, exactly where the prose line sits ("der Unterstrich
+   liegt gleich am Rand der Markierung", user decision 2026-11-21): the wash
+   is the content box, so the bar's offset is the box's bottom padding. */
 .prose .katex[data-syflo-hl-linked] {
   position: relative;
 }
@@ -380,109 +399,46 @@ body {
 }
 
 /*
- * Sprung-Flash aus dem Highlights-Drawer: die Markierung selbst leuchtet
- * WEICH auf und klingt weich wieder ab (Nutzerkorrektur 2026-07-22, 3.
- * Runde: Fade statt Blinken) — in IHRER Highlight-Farbe wie beim PDF.
- * ::highlight()-Pseudoelemente sind nicht direkt animierbar; stattdessen
- * animieren die Keyframes auf der Nachrichten-Zeile ([data-flash-range])
- * die registrierte Custom Property --syflo-flash-alpha, und die
- * ::highlight-Regeln mischen ihre Farben per color-mix damit (live in
- * Chromium verifiziert 2026-07-22). initial-value 1 = ohne laufende
- * Animation voller Flash — falls @property-Animation fehlt, degradiert es
- * zum alten statischen Aufleuchten statt zu gar nichts.
- * Gesättigte Gegenstücke zu den fünf Pastell-Produktfarben; wie die
- * Basisfarben feste Produktkonstanten — nie getheamt.
+ * Jump flash in the chat: the marked passage pulses — its surface lifts and
+ * sinks back three times — and the SAME halo the PDF has runs around its
+ * silhouette in the mark's colour. BOTH come from the overlay groups in
+ * flashGlow.ts (called from paintFlashChatRange): the halo group cuts the
+ * drop-shadow from the silhouette, the lift group (.syflo-hl-flash-lift,
+ * below) paints the lift over the very same rectangles, blended so the ink
+ * stays put. Nothing in the message itself animates.
+ *
+ * Why not a ::highlight lift any more (2026-07-22 → 2026-11-22): the pseudo
+ * cannot animate, so a custom property was animated on the message row and
+ * inherited into every descendant. On a KaTeX-heavy answer that is ~1,500
+ * elements restyled per frame — measured 2026-11-22: 59 ms a frame, i.e. the
+ * fill ran at ~16 fps and ~150 ms behind the compositor-driven halo, and the
+ * last pulse snapped off at its peak instead of fading ("beim Rücksprung
+ * zur großen Formel ist das Aufglühen sehr komisch"). The overlay lift is
+ * compositor-animated opacity: zero main-thread cost, always in phase.
+ *
+ * `--syflo-flash-alpha` stays registered: the PDF lift (syflo-pdf-hl-lift)
+ * animates it on the paper's own rectangles.
  */
 @property --syflo-flash-alpha {
   syntax: '<number>';
   inherits: true;
   initial-value: 1;
 }
-@keyframes syflo-hl-range-flash {
-  0%   { --syflo-flash-alpha: 0; }
-  50%  { --syflo-flash-alpha: 1; }
-  100% { --syflo-flash-alpha: 0; }
+/* The lift colour per mark colour. Light themes: white at 55 % under
+   `overlay` — on a pastel surface that is the old "55 % toward white"
+   (#FEF08A → 255/248/202, pixel-identical to the ::highlight lift), while
+   dark ink is left alone (overlay doubles darks: 15/23/42 → 23/36/65).
+   Matrix overrides both: its marks are dim tints and its ink is light, so it
+   lifts in the mark's OWN colour under `screen` — the tint glows toward the
+   marker tone and the light ink only gets lighter. */
+:root {
+  --syflo-flash-lift-blend: overlay;
+  --syflo-flash-lift-yellow: rgb(255 255 255 / 0.55);
+  --syflo-flash-lift-green: rgb(255 255 255 / 0.55);
+  --syflo-flash-lift-blue: rgb(255 255 255 / 0.55);
+  --syflo-flash-lift-pink: rgb(255 255 255 / 0.55);
+  --syflo-flash-lift-orange: rgb(255 255 255 / 0.55);
 }
-/* Zwei weiche Pulse (Nutzerkorrektur 2026-07-22: „es sollte zweimal
-   flashen") — gleicher Takt wie der Bubble-Glow (2 × 0,75 s = FLASH_MS in
-   ChatArea/index.tsx, beide zusammen ändern). */
-[data-flash-range='true'] {
-  animation: syflo-hl-range-flash 0.45s ease-in-out 3;
-}
-/* Der Puls geht AUFWÄRTS, nicht abwärts (Nutzer-Report 2026-08-14: „es wird
-   dunkel und wieder normal und wird dunkel noch mal — es sollte aufglühen").
-   Gilt für alle fünf Themes.
-
-   Vorher zog die Spitze auf den GESÄTTIGTEN Markerton und drehte zusätzlich
-   die Schriftfarbe auf Schwarz bzw. Weiß. Gemessen an der relativen Leuchtdichte
-   war jede Spitze dunkler als der Ruhezustand:
-       gelb   0,852 → 0,636 (0,75×)     grün   0,816 → 0,411 (0,50×)
-       blau   0,689 → 0,235 (0,34×)     pink   0,710 → 0,248 (0,35×)
-       orange 0,726 → 0,325 (0,45×)
-   Zwei Pulse abwärts also — genau der beschriebene Eindruck.
-
-   Jetzt zwei Bewegungen, die beide nach oben zeigen:
-   1. Die Fläche hellt den RUHETON um 45 % Weiß auf (1,07× bis 1,19×
-      Leuchtdichte). Über das `--syflo-hl-*`-Token, nicht über einen festen
-      Wert — Matrix dimmt seine Marker zu Tints, und dort muss die Aufhellung
-      von diesem gedimmten Ton ausgehen, sonst blitzt es weiß auf Schwarz.
-   2. Der farbige Schein selbst — und der kommt seit 2026-08-16 NICHT mehr
-      aus dieser Regel, sondern aus derselben Halo-Gruppe wie im PDF
-      (flashGlow.ts). Vorher standen hier ein `text-shadow` pro Glyphe und
-      ein 3 px starker Unterstrich, weil `::highlight()` weder `box-shadow`
-      noch `outline` kennt. Auf der hellen Blase verschwand der Schein aber
-      unter der fast weiß aufgehellten Fläche, und was sich sichtbar bewegte,
-      war der harte Strich: „im Chat glüht einfach nur der Unterstrich auf"
-      (Nutzer-Report 2026-08-16). Statt das Pseudo-Element weiter
-      auszureizen, misst der Flash die Rechtecke des Ranges aus und legt den
-      Halo als Element darüber — ein Signal für Chat, PDF, Transcript und
-      Kapitel.
-
-   Die Schriftfarbe wird NICHT mehr angefasst: sie kommt aus der ruhenden
-   `::highlight(syflo-chat-hl-*)`-Regel und bleibt über den ganzen Puls
-   stehen. Das Umkippen auf Schwarz/Weiß war der zweite Grund, warum es
-   dunkel wirkte. */
-::highlight(syflo-chat-hl-flash-yellow) {
-  background-color: color-mix(in srgb, color-mix(in srgb, #ffffff 55%, var(--syflo-hl-yellow)) calc(var(--syflo-flash-alpha) * 100%), transparent);
-  color: color-mix(in srgb, var(--syflo-flash-ink) calc(var(--syflo-flash-alpha) * 100%), var(--syflo-hl-ink));
-}
-::highlight(syflo-chat-hl-flash-green) {
-  background-color: color-mix(in srgb, color-mix(in srgb, #ffffff 55%, var(--syflo-hl-green)) calc(var(--syflo-flash-alpha) * 100%), transparent);
-  color: color-mix(in srgb, var(--syflo-flash-ink) calc(var(--syflo-flash-alpha) * 100%), var(--syflo-hl-ink));
-}
-::highlight(syflo-chat-hl-flash-blue) {
-  background-color: color-mix(in srgb, color-mix(in srgb, #ffffff 55%, var(--syflo-hl-blue)) calc(var(--syflo-flash-alpha) * 100%), transparent);
-  color: color-mix(in srgb, var(--syflo-flash-ink) calc(var(--syflo-flash-alpha) * 100%), var(--syflo-hl-ink));
-}
-::highlight(syflo-chat-hl-flash-pink) {
-  background-color: color-mix(in srgb, color-mix(in srgb, #ffffff 55%, var(--syflo-hl-pink)) calc(var(--syflo-flash-alpha) * 100%), transparent);
-  color: color-mix(in srgb, var(--syflo-flash-ink) calc(var(--syflo-flash-alpha) * 100%), var(--syflo-hl-ink));
-}
-::highlight(syflo-chat-hl-flash-orange) {
-  background-color: color-mix(in srgb, color-mix(in srgb, #ffffff 55%, var(--syflo-hl-orange)) calc(var(--syflo-flash-alpha) * 100%), transparent);
-  color: color-mix(in srgb, var(--syflo-flash-ink) calc(var(--syflo-flash-alpha) * 100%), var(--syflo-hl-ink));
-}
-/* Element twin for formulas (same reason as data-syflo-hl above): a flashed
-   formula pulses as one box. --syflo-flash-alpha inherits from the flashing
-   line, so both paths fade on the same clock.
-
-   Derselbe Richtungswechsel wie oben: aufgehellter Ruheton plus Schein im
-   gesättigten Markerton. Hier ist der Schein ein `box-shadow` statt eines
-   `text-shadow` — die Formel ist EIN Kasten, und der Schein soll um den
-   Kasten laufen, nicht um jede einzelne Glyphe. `box-shadow` verändert die
-   Kastenmaße nicht und rührt die 2026-08-09 eingemessene Grundlinie deshalb
-   nicht an. Die Schriftfarbe bleibt wieder unangetastet. */
-.prose .katex[data-syflo-hl-flash] {
-  background-color: color-mix(in srgb, var(--syflo-flash-lift) calc(var(--syflo-flash-alpha) * 100%), transparent);
-  color: color-mix(in srgb, var(--syflo-flash-ink) calc(var(--syflo-flash-alpha) * 100%), var(--syflo-hl-ink));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--syflo-flash-glow) calc(var(--syflo-flash-alpha) * 50%), transparent),
-              0 0 12px 2px color-mix(in srgb, var(--syflo-flash-glow) calc(var(--syflo-flash-alpha) * 45%), transparent);
-}
-.prose .katex[data-syflo-hl-flash='yellow'] { --syflo-flash-lift: color-mix(in srgb, #ffffff 55%, var(--syflo-hl-yellow)); --syflo-flash-glow: #FACC15; }
-.prose .katex[data-syflo-hl-flash='green']  { --syflo-flash-lift: color-mix(in srgb, #ffffff 55%, var(--syflo-hl-green));  --syflo-flash-glow: #22C55E; }
-.prose .katex[data-syflo-hl-flash='blue']   { --syflo-flash-lift: color-mix(in srgb, #ffffff 55%, var(--syflo-hl-blue));   --syflo-flash-glow: #3B82F6; }
-.prose .katex[data-syflo-hl-flash='pink']   { --syflo-flash-lift: color-mix(in srgb, #ffffff 55%, var(--syflo-hl-pink));   --syflo-flash-glow: #EC4899; }
-.prose .katex[data-syflo-hl-flash='orange'] { --syflo-flash-lift: color-mix(in srgb, #ffffff 55%, var(--syflo-hl-orange)); --syflo-flash-glow: #F97316; }
 
 /*
  * Flash nach einem Sprung aus dem Highlights-Drawer: pulsierender Glow in
@@ -500,6 +456,11 @@ body {
   }
 }
 .syflo-hl-flash {
+  animation: syflo-hl-flash 0.45s ease-in-out 3;
+}
+/* A jump to a QUESTION glows on its bubble, not on the full-width row
+   (the row lit the empty half left of the right-aligned bubble). */
+[data-flash='true'] [data-bubble='user'] {
   animation: syflo-hl-flash 0.45s ease-in-out 3;
 }
 
@@ -551,6 +512,20 @@ body {
 .syflo-hl-flash-group > div {
   background: var(--syflo-flash-fill, #ffffff);
 }
+/* The lift twin of the halo group: same rectangles, same beat, but its
+   rectangles are the lift colour and it blends with the mark underneath
+   (tokens above). No filter here — the halo is the other group's job. */
+.syflo-hl-flash-lift {
+  opacity: 0;
+  animation: syflo-hl-flash-group 0.45s ease-in-out 3;
+  mix-blend-mode: var(--syflo-flash-lift-blend, overlay);
+}
+.syflo-hl-flash-lift > div { background: var(--flash-lift, rgb(255 255 255 / 0.55)); }
+.syflo-hl-flash-lift[data-color='yellow'] { --flash-lift: var(--syflo-flash-lift-yellow); }
+.syflo-hl-flash-lift[data-color='green']  { --flash-lift: var(--syflo-flash-lift-green); }
+.syflo-hl-flash-lift[data-color='blue']   { --flash-lift: var(--syflo-flash-lift-blue); }
+.syflo-hl-flash-lift[data-color='pink']   { --flash-lift: var(--syflo-flash-lift-pink); }
+.syflo-hl-flash-lift[data-color='orange'] { --flash-lift: var(--syflo-flash-lift-orange); }
 
 /* Die eigentliche Aufhellung: die Ruhe-Markierung selbst wird für die Dauer des
    Pulses heller. Sie liegt in der Multiply-Gruppe (PdfView/index.tsx:895), und
@@ -574,6 +549,39 @@ body {
 [data-flash='true'][data-color='blue']   { background-color: color-mix(in srgb, #FFFFFF calc(var(--syflo-flash-alpha) * 55%), #BFDBFE); }
 [data-flash='true'][data-color='pink']   { background-color: color-mix(in srgb, #FFFFFF calc(var(--syflo-flash-alpha) * 55%), #FBCFE8); }
 [data-flash='true'][data-color='orange'] { background-color: color-mix(in srgb, #FFFFFF calc(var(--syflo-flash-alpha) * 55%), #FED7AA); }
+
+/*
+ * The thread from a quote to its source (jumpThread.ts; mockup-jump-transition
+ * C, 2026-11-20): drawn in the theme's ACCENT, not the mark's color — it is a
+ * pointer of the UI, not part of the highlight. Durations mirror
+ * THREAD_DRAW_MS / THREAD_DOT_MS / THREAD_FADE_MS.
+ */
+.syflo-jump-thread {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 50;
+  pointer-events: none;
+  overflow: visible;
+}
+.syflo-jump-thread path {
+  fill: none;
+  stroke: var(--color-blue-600);
+  stroke-width: 3;
+  stroke-linecap: round;
+  /* The draw itself is a Web Animation (jumpThread.ts), not a transition. */
+}
+.syflo-jump-thread circle {
+  fill: var(--color-blue-600);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.syflo-jump-thread.is-landed circle { opacity: 1; }
+.syflo-jump-thread.is-fading path,
+.syflo-jump-thread.is-fading circle {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
 
 /*
  * ============================================================
@@ -621,6 +629,11 @@ body {
   --color-blue-600: #2563eb;
   --color-blue-700: #1d4ed8;
   --color-blue-800: #1e40af;
+  /* the corrected words carry a wash of the bubble's white ink (ADR-0019 swap,
+     glow). A resolved color on purpose: `color-mix(… currentColor …)` cannot be
+     interpolated, Chromium then flips the wash off at half time instead of
+     fading it (measured 2026-12-06, design/pw-correction-glow-compare.mjs). */
+  --syflo-corr-wash: color-mix(in srgb, var(--color-white) 38%, transparent);
 }
 
 /* ---------- Basic · the two chat surfaces (design/mockup-basic-bubbles.html,
@@ -714,8 +727,8 @@ body {
   --syflo-shadow-ink: #26264f;
 }
 /* design:mushroom.pixel-display-font — Baloo 2 UI, Press Start 2P display */
-:root[data-theme='mushroom-kingdom'] body {
-  font-family: 'Baloo 2', -apple-system, sans-serif;
+:root[data-theme='mushroom-kingdom'] {
+  --syflo-font-ui: 'Baloo 2', -apple-system, sans-serif;
 }
 :root[data-theme='mushroom-kingdom'] .font-serif {
   /* Family only — NO font-size: this rule is unlayered and a fixed size here
@@ -851,8 +864,8 @@ body {
   --syflo-shadow-ink: #d5c88f;
 }
 /* design:hyrule.marcellus-display — Karla UI, Marcellus display */
-:root[data-theme='hyrule'] body {
-  font-family: 'Karla', -apple-system, sans-serif;
+:root[data-theme='hyrule'] {
+  --syflo-font-ui: 'Karla', -apple-system, sans-serif;
 }
 :root[data-theme='hyrule'] .font-serif {
   font-family: 'Marcellus', serif;
@@ -943,8 +956,8 @@ body {
   --radius-3xl: 22px;
 }
 /* design:inkblue.grotesk-display — DM Sans UI, Space Grotesk display (bundled) */
-:root[data-theme='ink-blue'] body {
-  font-family: 'DM Sans', -apple-system, sans-serif;
+:root[data-theme='ink-blue'] {
+  --syflo-font-ui: 'DM Sans', -apple-system, sans-serif;
 }
 :root[data-theme='ink-blue'] .font-serif {
   font-family: 'Space Grotesk', 'DM Sans', sans-serif;
@@ -966,7 +979,7 @@ body {
   background-color: #3b82f6;
 }
 :root[data-theme='ink-blue'] .bg-blue-600:not(.w-2),
-:root[data-theme='ink-blue'] .bg-blue-500:not(.w-2) {
+:root[data-theme='ink-blue'] .bg-blue-500:not(.w-2):not(.shadow-none) {
   box-shadow: 4px 4px 0 var(--syflo-shadow-ink);
 }
 :root[data-theme='ink-blue'] .bg-blue-600:hover,
@@ -1068,8 +1081,8 @@ body {
   --syflo-shadow-ink: #10331b;
 }
 /* design:matrix.mono-font — IBM Plex Mono UI, Share Tech Mono display (bundled) */
-:root[data-theme='matrix'] body {
-  font-family: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+:root[data-theme='matrix'] {
+  --syflo-font-ui: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
 }
 :root[data-theme='matrix'] .font-serif {
   font-family: 'Share Tech Mono', 'IBM Plex Mono', monospace;
@@ -1112,7 +1125,7 @@ body {
   box-shadow: 0 0 12px rgba(43, 231, 107, 0.35);
 }
 :root[data-theme='matrix'] .bg-blue-600:not(.w-2),
-:root[data-theme='matrix'] .bg-blue-500:not(.w-2) {
+:root[data-theme='matrix'] .bg-blue-500:not(.w-2):not(.shadow-none) {
   box-shadow: 4px 4px 0 var(--syflo-shadow-ink), 0 0 12px rgba(43, 231, 107, 0.35);
 }
 :root[data-theme='matrix'] .bg-green-500 {
@@ -1189,14 +1202,16 @@ body {
   --syflo-hl-pink: rgba(236, 72, 153, 0.28);
   --syflo-hl-orange: rgba(249, 115, 22, 0.28);
   --syflo-hl-ink: var(--color-gray-950);
-  /* Im Flash-Höhepunkt kippt die Tinte auf Phosphor-Schwarz. Matrix ist das
-     einzige dunkle Theme: sein Ruhe-Ink ist HELL (gray-950 ist hier fast
-     weiß), und die aufglühende Fläche wird ebenfalls hell — hell auf hell
-     ergab 1,08:1 (gemessen 14.08.2026), die Schrift verschwand im Puls.
-     #021206 ist derselbe Ton, den das Theme schon in `::selection` unter dem
-     Phosphorgrün einsetzt: eine helle Markierung mit dunkler Schrift ist hier
-     die vertraute Geste, nicht eine neue. */
-  --syflo-flash-ink: #021206;
+  /* The lift in the mark's own colour (see the :root tokens): the 28 % tint
+     glows toward the marker tone under `screen`, the light ink only gets
+     lighter. The near-white lift of the light themes would swallow the light
+     ink; the opaque marker peak (2026-11-21 midday) read as "sehr gelb". */
+  --syflo-flash-lift-blend: screen;
+  --syflo-flash-lift-yellow: rgb(250 204 21 / 0.5);
+  --syflo-flash-lift-green: rgb(34 197 94 / 0.5);
+  --syflo-flash-lift-blue: rgb(59 130 246 / 0.5);
+  --syflo-flash-lift-pink: rgb(236 72 153 / 0.5);
+  --syflo-flash-lift-orange: rgb(249 115 22 / 0.5);
   /* Der Halo der Flash-Gruppe wird aus einer Silhouette geschnitten, die
      selbst unsichtbar bleiben muss. Auf hellem Grund tut das Weiß × multiply,
      auf dem Phosphor-Schwarz hier das Gegenstück Schwarz × screen. */
@@ -1238,10 +1253,27 @@ body {
 .shadow-2xl {
   box-shadow: 6px 6px 0 var(--syflo-shadow-ink);
 }
+/* Logo without its wordmark (components/Logo.tsx `markOnly`): every theme's
+   variant is [mark, word], the word is always the last child. */
+.syflo-logo-mark-only > :last-child {
+  display: none;
+}
+
 /* Accent buttons everywhere (the w-2 exception is the provider status dot) */
 .bg-blue-600:not(.w-2),
-.bg-blue-500:not(.w-2) {
+.bg-blue-500:not(.w-2):not(.shadow-none) {
   box-shadow: 4px 4px 0 var(--syflo-shadow-ink);
+}
+/* The progress edge's fill (components/ProgressEdgeBar.tsx) is a 5 px bar,
+   not a button: no theme may dress it as one. Mushroom Kingdom's button skin
+   (2 px navy border + 3 px inset bottom line) showed as a black line along
+   the front of the edge (user report 2026-12-06); the offset shadows of the
+   other themes were merely clipped. Specificity matches the themed
+   `:root[data-theme] .bg-blue-600:not(…)` rules and this comes later. */
+:root[data-theme] .syflo-edge-fill.bg-blue-600,
+.syflo-edge-fill.bg-blue-600 {
+  border: 0;
+  box-shadow: none;
 }
 /* User chat bubble in the default theme (themed bubble rules override) */
 .bg-gray-100.select-text {
@@ -1269,11 +1301,53 @@ body .katex .boldsymbol,
 body .katex .textrm {
   font-family: inherit;
 }
+/* Glyphs that exist ONLY in KaTeX_Main (Private Use Area: the slash of
+   \not/\neq, \imath, \jmath) must not inherit the UI font — no UI or
+   system font has them and Chromium painted its missing-glyph box (user
+   report 2026-12-11, "Sicherheit [box] Stabilität"). markdown/katexOptions.ts
+   wraps those symbols in this class; see the test next to it. */
+body .katex .syflo-katex-main {
+  font-family: KaTeX_Main, 'Times New Roman', serif;
+}
+/* \imath and \jmath are letters: KaTeX's italic math face holds their
+   glyphs, KaTeX_Main's italic face does not (tofu, Playwright 2026-12-11). */
+body .katex .syflo-katex-main .mathnormal {
+  font-family: KaTeX_Math, 'Times New Roman', serif;
+  font-style: italic;
+}
 /* Accents (\hat, \tilde, \bar) are symbols, not letters: UI fonts draw a
    big high caret where KaTeX's positioning expects its own flat accent
    glyph — the hat sat ON the letter (user report 2026-07-28). */
 body .katex .accent-body {
   font-family: KaTeX_Main, 'Times New Roman', serif;
+}
+/* Matrix is the one exception (user decision 2026-11-20, design/
+   mockup-math-font.html, Variante D): IBM Plex Mono has no math metrics —
+   every glyph the same width, "min" and "arg max" as code, sub-/superscripts
+   glued to their base — and a screen of equations was unreadable. Formulas
+   there use KaTeX's own faces (upright KaTeX_Main, italic KaTeX_Math), as a
+   paper would; the other four themes keep inheriting their UI font. */
+:root[data-theme='matrix'] .katex {
+  font-family: KaTeX_Main, 'Times New Roman', serif;
+  font-size: 1.1em;
+}
+:root[data-theme='matrix'] .katex .mathnormal {
+  font-family: KaTeX_Math, 'Times New Roman', serif;
+  font-style: italic;
+}
+:root[data-theme='matrix'] .katex .mathit {
+  font-family: KaTeX_Main, 'Times New Roman', serif;
+  font-style: italic;
+}
+:root[data-theme='matrix'] .katex .mathrm,
+:root[data-theme='matrix'] .katex .textrm {
+  font-family: KaTeX_Main, 'Times New Roman', serif;
+  font-style: normal;
+}
+:root[data-theme='matrix'] .katex .mathbf,
+:root[data-theme='matrix'] .katex .boldsymbol {
+  font-family: KaTeX_Main, 'Times New Roman', serif;
+  font-weight: bold;
 }
 
 /* Single-line clip for strings that contain rendered KaTeX (sidebar titles,
@@ -1285,6 +1359,15 @@ body .katex .accent-body {
   overflow: hidden;
   white-space: nowrap;
   mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+}
+
+/* Full-quote tooltip under the branch header: display formulas keep their
+   block layout here (the header line folds them inline), but KaTeX's 1em
+   block margins are chat spacing, not tooltip spacing. A formula wider than
+   the card is clipped, not scrolled — the card is pointer-events-none. */
+.syflo-quote-tooltip .katex-display {
+  margin: 0.4em 0;
+  overflow: hidden;
 }
 
 /* Mind-map nodes — sized inline in MindMap/index.tsx, all colors/borders/
@@ -1307,6 +1390,29 @@ body .katex .accent-body {
 }
 .syflo-map-node-root:hover {
   box-shadow: 8px 8px 0 var(--syflo-shadow-ink);
+}
+/* The door on a chosen card (design/mockup-learning-map.html §16 A): a small
+   framed arrow in the footer. Ink and wash come from the card's own text
+   colour, so it reads on every theme's card — and on the root's accent. */
+.syflo-map-door {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid currentColor;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: inherit;
+  opacity: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, transform 120ms ease;
+}
+.syflo-map-door:hover {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+.syflo-map-door:active {
+  transform: translateY(1px);
 }
 
 /*
@@ -1435,6 +1541,53 @@ body .katex .accent-body {
   color: var(--syflo-map-node-text);
   border: 1px solid var(--syflo-map-node-line);
 }
+
+/*
+ * Learning map (ADR-0020, design/mockup-learning-map.html). Cross links wear
+ * the theme's active ink like the lit path; a proposal is dashed. The label
+ * pill and the review card take the node's own surface so they sit on the
+ * canvas like the cards do.
+ */
+.syflo-mindmap-pane .react-flow__edge-path.syflo-map-link-path {
+  stroke: var(--syflo-map-active);
+  stroke-width: 2px;
+}
+.syflo-mindmap-pane .react-flow__edge-path.syflo-map-link-path.proposed {
+  stroke-dasharray: 5 5;
+  opacity: 0.8;
+}
+.syflo-map-xlabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--syflo-map-node-line);
+  background: var(--syflo-map-node-bg);
+  color: var(--syflo-map-node-text);
+  padding: 3px 8px 3px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.syflo-map-xlabel.proposed {
+  border-style: dashed;
+}
+.syflo-map-xbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+}
+.syflo-map-xbtn:hover {
+  background: var(--color-gray-100);
+}
+.syflo-map-pop {
+  background: var(--syflo-map-node-bg);
+  color: var(--syflo-map-node-text);
+  border-color: var(--syflo-map-node-line);
+  box-shadow: 4px 4px 0 var(--syflo-shadow-ink);
+}
 /*
  * Typing indicator (design/mockup-fun-themes-v4.html .typing/.tdot):
  * three bouncing dots, no bubble around them (user decision 2026-07-20).
@@ -1507,9 +1660,12 @@ body .katex .accent-body {
 
    CSS-only on purpose: no wrapper component, no state, so an icon button
    becomes explainable by adding one attribute wherever it already lives.
-   Keep `title` for elements that DO show their text and only need the
-   untruncated version on hover — a chat title, a filename. Those two jobs
-   look different and should stay different.
+   Elements that DO show their text and only need the untruncated version on
+   hover — a chat title, a filename, a question in a menu — get the SAME
+   bubble through overflowTip.ts, which arms it only while the label is
+   really cut and places it fixed (`data-tip-fixed`, below). The native
+   `title` is used nowhere (user rule 2026-11-22: wherever the whole text
+   is not readable, hovering shows it).
 
    And NOT every icon needs one. A control sitting right next to the value it
    changes explains itself: −/+ beside "100 %", ‹/› beside "3 / 19", the
@@ -1526,13 +1682,11 @@ body .katex .accent-body {
 [data-tip]:not(.absolute):not(.fixed):not(.sticky) {
   position: relative;
 }
-[data-tip]::after {
-  content: attr(data-tip);
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 50%;
-  translate: -50%;
-  z-index: 60;
+/* One look for every Kurzinfo: the ::after bubble AND the one real element
+   that cannot be an ::after — the branch quote under the chat header, which
+   carries formulas `attr()` cannot render (`.syflo-tip-card`). */
+[data-tip]::after,
+.syflo-tip-card {
   padding: 4px 8px;
   border-radius: 6px;
   background: var(--color-gray-900);
@@ -1540,8 +1694,16 @@ body .katex .accent-body {
   font-size: 11px;
   font-weight: 500;
   line-height: 1.35;
-  white-space: nowrap;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  translate: -50%;
+  z-index: 60;
+  white-space: nowrap;
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
@@ -1567,6 +1729,30 @@ body .katex .accent-body {
   white-space: normal;
   width: max-content;
   max-width: 14rem;
+}
+/* A column-wide row (progress edge) carries a whole question: the bubble may
+   be as wide as the row, so a long question wraps into a few lines, not ten. */
+[data-tip][data-tip-wrap='wide']::after {
+  left: 1rem;
+  max-width: calc(100% - 2rem);
+}
+/* A row armed by overflowTip.ts shows its text in the floating bubble under
+   <body> instead (see there: ::after bubbles are clipped by menus and scroll
+   boxes); `data-tip` stays on the row as state, its ::after is suppressed. */
+[data-tip][data-tip-fixed]::after {
+  content: none;
+}
+.syflo-tip-floating {
+  position: fixed;
+  z-index: 1000;
+  width: max-content;
+  white-space: normal;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+.syflo-tip-floating[data-on] {
+  opacity: 1;
 }
 @media (hover: hover) {
   [data-tip]:hover::after {
@@ -1630,6 +1816,11 @@ body .katex .accent-body {
   --syflo-think-a: #d8433b;
   --syflo-think-b: #efb43a;
   --syflo-ease-fun: cubic-bezier(0.34, 1.45, 0.6, 1);
+  /* the corrected words carry a wash of the bubble's cream ink after the pop
+     (ADR-0019 swap, 2026-12-08: the same word glow as Simply Blue; the coin
+     wiggle and the gold cues before it were not liked). Resolved on purpose,
+     see the Simply Blue token. */
+  --syflo-corr-wash: color-mix(in srgb, var(--color-white) 38%, transparent);
   --syflo-map-canvas: #79adfb;
   --syflo-map-dots: rgba(255, 255, 255, 0.35);
   --syflo-map-node-bg: #fffdf4;
@@ -1661,6 +1852,9 @@ body .katex .accent-body {
   --syflo-think-a: #2aa198;
   --syflo-think-b: #b8963a;
   --syflo-ease-fun: cubic-bezier(0.35, 1.1, 0.45, 1);
+  /* the corrected words glow Triforce-gold on the teal bubble (ADR-0019 swap, HT2) */
+  --syflo-corr-rune: #f2d06b;
+  --syflo-corr-rune-halo: rgba(242, 208, 107, 0.9);
   --syflo-map-canvas: #efebda;
   --syflo-map-dots: rgba(142, 144, 120, 0.35);
   --syflo-map-node-bg: #f8f5e8;
@@ -1681,11 +1875,6 @@ body .katex .accent-body {
 :root[data-theme='hyrule'] .syflo-map-node-root {
   border-color: #b8963a;
 }
-/* Hyrule: sanfter Glow auf den Typing-Punkten (mockup v4, Zeile .typing .tdot) */
-:root[data-theme='hyrule'] .syflo-typing-dot {
-  box-shadow: 0 0 6px currentColor;
-}
-
 /* Matrix — Phosphor-Knoten, gestrichelte grüne Pfade, Glow auf der Wurzel */
 :root[data-theme='matrix'] {
   --syflo-think-a: #2be76b;
@@ -2080,4 +2269,239 @@ button:focus-visible,
 /* Dieselbe Rücksicht wie bei den Kapitelkarten. */
 @media (prefers-reduced-motion: reduce) {
   .syflo-btw-in { animation: none; }
+}
+
+/*
+ * Motion vocabulary for the whole app (user request 2026-11-21: "jede Taste
+ * und alle Übergänge sollten smooth sein, eine kleine Reaktion, damit es am
+ * Leben fühlt" — and "nicht übertreiben"). Three gestures, nothing else:
+ *
+ * 1. Buttons answer the press: a 3 % squeeze while the pointer is down, eased
+ *    back on release. The `scale` property, not `transform`, so Tailwind's
+ *    translate utilities (`-translate-x-1/2` on the scroll-down button) keep
+ *    their own channel. One transition list for every button — unlayered, it
+ *    outranks the `transition-colors` utilities, so color, opacity and the
+ *    squeeze all move on the same 140 ms clock instead of each button
+ *    picking its own.
+ * 2. Floating surfaces (menus, dialogs, the highlight popup) pop in: opacity
+ *    plus a 2 % scale over 140 ms. Keyed off the ARIA roles that ADR-0011
+ *    already requires, so a new menu joins for free.
+ * 3. Content that arrives (a chat opening, a definition loaded) fades up
+ *    3 px over 180 ms — `.syflo-content-in` on the element that mounts.
+ *
+ * All three stop under prefers-reduced-motion. Timing follows the theme's
+ * `--syflo-ease-fun`.
+ */
+button,
+[role='button'],
+[data-focus-item].cursor-pointer {
+  transition-property: color, background-color, border-color, opacity, box-shadow, scale, transform, translate, margin, width;
+  transition-duration: 140ms;
+  transition-timing-function: var(--syflo-ease-fun, ease);
+}
+button:not(:disabled):active,
+[role='button']:not([aria-disabled='true']):active {
+  scale: 0.97;
+}
+[data-focus-item].cursor-pointer:active {
+  scale: 0.985;
+}
+@keyframes syflo-pop-in {
+  from { opacity: 0; scale: 0.98; }
+  to { opacity: 1; scale: 1; }
+}
+[role='menu'],
+[role='dialog'] {
+  animation: syflo-pop-in 140ms var(--syflo-ease-fun, ease) both;
+}
+/* The saved receipt of the note field's check (docs/STYLE.md, note field):
+   the check lands — a dip and a bounce up in the pressed wash — then the
+   button slides out on its own transition. Scale only — never transform. */
+@keyframes syflo-receipt-pop {
+  0% { scale: 0.8; }
+  45% { scale: 1.22; }
+  70% { scale: 0.96; }
+  100% { scale: 1; }
+}
+.syflo-receipt-pop {
+  animation: syflo-receipt-pop 320ms var(--syflo-ease-fun, ease) both;
+}
+@keyframes syflo-content-in {
+  from { opacity: 0; translate: 0 3px; }
+  to { opacity: 1; translate: 0 0; }
+}
+.syflo-content-in {
+  animation: syflo-content-in 180ms var(--syflo-ease-fun, ease) both;
+}
+/* A fresh coach answer arrives piece by piece (mockup-learning-map §10 B):
+   each part runs the content-in beat, its delay set inline (n × 90 ms). */
+.syflo-coach-in {
+  animation: syflo-content-in 220ms var(--syflo-ease-fun, ease) both;
+}
+/* The review card leaving after "Next" (mockup-learning-map §15 T3, 2026-12-14):
+   16 px to the left and out in 160 ms; the next card rises 90 ms later. */
+@keyframes syflo-review-out {
+  to { opacity: 0; translate: -16px 0; }
+}
+.syflo-review-out {
+  animation: syflo-review-out 160ms ease both;
+}
+@media (prefers-reduced-motion: reduce) {
+  button, [role='button'], [data-focus-item].cursor-pointer { transition-duration: 0s; }
+  button:not(:disabled):active, [role='button']:not([aria-disabled='true']):active, [data-focus-item].cursor-pointer:active { scale: 1; }
+  [role='menu'], [role='dialog'], .syflo-content-in, .syflo-receipt-pop, .syflo-coach-in, .syflo-review-out { animation: none; }
+}
+
+/*
+ * The corrected question replacing the typed one (ADR-0019; decided
+ * 2026-12-05 from design/mockup-correction-transition.html §02): one gesture
+ * per theme, chosen in correctionSwap.ts and set as `.syflo-corr-<variant>`
+ * on the two-layer container and `.syflo-corr-host-<variant>` on the bubble.
+ * `.is-go` arrives one frame after mount. The text settles within ~300 ms in
+ * every variant; the bubble gestures (hop, sheen) run a little longer.
+ * Reduced motion never mounts the swap (the hook checks), the rules below
+ * only guard the CSS.
+ */
+.syflo-corr-swap {
+  display: grid;
+  overflow: hidden;
+  transition: height 220ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.syflo-corr-swap > p { grid-area: 1 / 1; }
+.syflo-corr-new { opacity: 0; }
+/* fade (fallback), glow (Simply Blue), sheen (Hyrule): a crossfade under the gesture */
+.syflo-corr-fade .syflo-corr-old,
+.syflo-corr-glow .syflo-corr-old { transition: opacity 140ms ease; }
+.syflo-corr-fade .syflo-corr-new,
+.syflo-corr-glow .syflo-corr-new { transition: opacity 220ms ease 60ms; }
+/* hop (Mushroom): the text swaps at the top of the jump (~300 ms in) */
+.syflo-corr-hop .syflo-corr-old { transition: opacity 120ms ease 120ms; }
+.syflo-corr-hop .syflo-corr-new { transition: opacity 200ms ease 200ms; }
+.syflo-corr-sheen .syflo-corr-old { transition: opacity 180ms ease 240ms; }
+.syflo-corr-sheen .syflo-corr-new { transition: opacity 240ms ease 320ms; }
+/* settle (Ink Blue): the old text lifts and blurs, the new one settles from below */
+.syflo-corr-settle .syflo-corr-old { transition: opacity 160ms ease, translate 160ms ease, filter 160ms ease; }
+.syflo-corr-settle .syflo-corr-new {
+  translate: 0 5px;
+  filter: blur(2px);
+  transition: opacity 240ms ease 80ms, translate 240ms cubic-bezier(0.2, 0.7, 0.2, 1) 80ms, filter 240ms ease 80ms;
+}
+.syflo-corr-swap.is-go .syflo-corr-old { opacity: 0; }
+.syflo-corr-swap.is-go .syflo-corr-new { opacity: 1; }
+.syflo-corr-settle.is-go .syflo-corr-old { translate: 0 -5px; filter: blur(2px); }
+.syflo-corr-settle.is-go .syflo-corr-new { translate: 0 0; filter: blur(0); }
+/* decode (Matrix): only the new layer exists; the flickering glyphs glow in the accent */
+.syflo-corr-decode .syflo-corr-old { display: none; }
+.syflo-corr-decode .syflo-corr-new { opacity: 1; }
+.syflo-corr-glyphs { color: var(--color-blue-600); }
+/* hop (Mushroom): squash & stretch — the bubble ducks, springs 14 px up and
+   stretches, lands with a second squash on the theme's bouncy easing
+   (mockup §03 M1, 2026-12-06: the earlier 6-px hop went unnoticed) */
+.syflo-corr-host-hop { transform-origin: 50% 100%; }
+.syflo-corr-host-hop.is-go { animation: syflo-corr-hop 640ms linear both; }
+@keyframes syflo-corr-hop {
+  0% { translate: 0 0; scale: 1 1; animation-timing-function: ease-in; }
+  18% { translate: 0 2px; scale: 1.06 0.9; animation-timing-function: cubic-bezier(0.2, 0.9, 0.3, 1); }
+  48% { translate: 0 -14px; scale: 0.97 1.07; animation-timing-function: ease-in; }
+  76% { translate: 0 0; scale: 1.05 0.93; animation-timing-function: var(--syflo-ease-fun, ease); }
+  100% { translate: 0 0; scale: 1 1; }
+}
+/* the word cue after the gesture (mockup §05, 2026-12-06): each changed word
+   is a span with its stagger index --i (capped, see WORD_CUE_MAX_STAGGER) */
+.syflo-corr-word { display: inline-block; }
+/* glow (Simply Blue) and hop (Mushroom): after the crossfade / the pop every
+   changed word carries a light wash of the bubble's ink (--syflo-corr-wash,
+   white on the accent bubble, cream on the red one) that fades over one beat
+   — no movement, the text marks the swap (mockup §04 S1, 2026-12-06: the
+   earlier brightness pulse + ring was not seen in the bubble; 2026-12-08:
+   Mushroom keeps its pop but takes the same word cue — the coin wiggle and
+   the gold cues of §05/§06 were not liked). In hop the wash starts as the
+   bubble lands (300 ms, the text swaps at the top of the jump). */
+.syflo-corr-glow .syflo-corr-word,
+.syflo-corr-hop .syflo-corr-word { border-radius: 3px; padding: 0 2px; margin: 0 -2px; }
+.syflo-corr-glow.is-go .syflo-corr-word { animation: syflo-corr-glow 1350ms ease-out 200ms both; }
+.syflo-corr-hop.is-go .syflo-corr-word { animation: syflo-corr-glow 1350ms ease-out 300ms both; }
+@keyframes syflo-corr-glow {
+  0% { background-color: var(--syflo-corr-wash, transparent); }
+  100% { background-color: transparent; }
+}
+/* sheen: each changed word lights up like a rune (the theme's gold, see
+   --syflo-corr-rune in the Hyrule block) and settles to the bubble's ink (HT2) */
+.syflo-corr-sheen.is-go .syflo-corr-word {
+  animation: syflo-corr-rune 1100ms ease-out calc(420ms + var(--i, 0) * 90ms) both;
+}
+@keyframes syflo-corr-rune {
+  0%, 35% {
+    color: var(--syflo-corr-rune, currentColor);
+    text-shadow: 0 0 10px var(--syflo-corr-rune-halo, transparent), 0 0 2px var(--syflo-corr-rune-halo, transparent);
+  }
+  100% { color: inherit; text-shadow: 0 0 0 transparent; }
+}
+/* sheen (Hyrule): a light glint sweeps the bubble once, left to right — a
+   glint, not the accent: the Hyrule bubble is itself teal */
+.syflo-corr-host-sheen { position: relative; overflow: hidden; }
+.syflo-corr-host-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(100deg, transparent 35%, rgb(255 255 255 / 0.45) 50%, transparent 65%);
+  translate: -55% 0;
+}
+.syflo-corr-host-sheen.is-go::after { animation: syflo-corr-sheen 720ms ease-in-out both; }
+@keyframes syflo-corr-sheen {
+  0% { translate: -55% 0; opacity: 0; }
+  15% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { translate: 55% 0; opacity: 0; }
+}
+/* the ring under the bubble fades for one beat before the card takes the row */
+.syflo-corr-busy-gone { opacity: 0; transition: opacity 140ms ease; }
+/* the row under the bubble while the swap plays (CorrectionTail): ring and
+   card in one cell, the height glides from the ring's row to the card's
+   (set inline, like the swap's) — a step there moved the whole view in a
+   long chat (measured 2026-12-08: 79 px up, 28 px down). Without a card the
+   cell closes and pulls in the column gap (is-empty). */
+.syflo-corr-tail {
+  display: grid;
+  overflow: hidden;
+  transition: height 320ms cubic-bezier(0.2, 0.7, 0.2, 1), margin-top 320ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.syflo-corr-tail > * { grid-area: 1 / 1; }
+.syflo-corr-tail.is-empty { margin-top: -0.5rem; }
+/* While that row grows, Chromium's scroll anchoring followed it (its anchor
+   node sat below the row): the question slid 49 px up, then stopped. The
+   column places questions itself (ChatArea, QUESTION_ANCHOR_GAP), so for the
+   ~2 s of the swap the browser's anchoring is off — measured 2026-12-08, the
+   bubble then stays put to the pixel. */
+[data-testid="chat-scroll-container"]:has(.syflo-corr-tail) { overflow-anchor: none; }
+@media (prefers-reduced-motion: reduce) {
+  .syflo-corr-swap, .syflo-corr-old, .syflo-corr-new, .syflo-corr-busy-gone, .syflo-corr-tail { transition: none; }
+  .syflo-corr-host-hop.is-go, .syflo-corr-host-sheen.is-go::after, .syflo-corr-word { animation: none; }
+  .syflo-corr-swap.is-go .syflo-corr-old { display: none; }
+}
+
+/*
+ * Bookmark (ADR-0022, mockup-resume §09): the learning map opens from the
+ * bookmark card as a change of scene, not a cut — the chat fades and rises
+ * 6 px, the map comes in from below 90 ms later; the way back plays it in
+ * reverse. Reduced motion: no motion.
+ */
+@keyframes syflo-view-rise {
+  from { opacity: 0; translate: 0 14px; }
+  to { opacity: 1; translate: 0 0; }
+}
+.syflo-view-rise { animation: syflo-view-rise 260ms var(--syflo-ease-fun, ease) 90ms both; }
+@keyframes syflo-view-sink {
+  from { opacity: 1; translate: 0 0; }
+  to { opacity: 0; translate: 0 14px; }
+}
+.syflo-view-sink { animation: syflo-view-sink 220ms ease both; pointer-events: none; }
+.syflo-view-stage { transition: opacity 220ms ease, translate 220ms ease; }
+.syflo-view-dim { opacity: 0; translate: 0 -6px; }
+@media (prefers-reduced-motion: reduce) {
+  .syflo-view-rise, .syflo-view-sink { animation-duration: 0s; animation-delay: 0s; }
+  .syflo-view-stage { transition: none; }
 }

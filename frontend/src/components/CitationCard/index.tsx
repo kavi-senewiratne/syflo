@@ -25,6 +25,7 @@ import {
 import type { PaperReference } from '../../types';
 import { useStrings } from '../../strings';
 import { MathText } from '../MathText';
+import { overflowTipFromText } from '../../overflowTip';
 
 export interface CitationCardTarget {
   reference: PaperReference;
@@ -318,7 +319,8 @@ export function CitationCard({
               `title`, so nothing a clamp hides becomes unreachable. */}
           <p
             data-testid="citation-title"
-            title={title || ref.rawText}
+            data-overflow-label=""
+            {...overflowTipFromText({ wide: true })}
             className={`line-clamp-3 ${
               title
                 ? 'font-semibold text-sm text-gray-900 leading-snug'
@@ -379,6 +381,7 @@ export function CitationCard({
                 onClick={() => setUnfolded(true)}
                 data-testid="citation-more"
                 aria-expanded={false}
+                {...overflowTipFromText({ wide: true })}
                 className="flex items-center gap-1.5 min-w-0 max-w-full text-left text-[11px] text-blue-700 hover:text-blue-800 transition-colors"
               >
                 <ChevronDown size={12} className="shrink-0" />
@@ -386,7 +389,7 @@ export function CitationCard({
                     venue name in the summary pushed every card to the 440px
                     cap (measured in the running app 2026-08-09). The title
                     decides the width; this line follows it. */}
-                <span className="truncate">{foldedFacts.join('  |  ')}</span>
+                <span data-overflow-label="" className="truncate">{foldedFacts.join('  |  ')}</span>
               </button>
             ))}
 

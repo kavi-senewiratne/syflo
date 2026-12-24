@@ -18,6 +18,7 @@ import { useEffect, useState } from 'react';
 import { Check, CreditCard, Info, Lock } from 'lucide-react';
 import { useStrings } from '../../strings';
 import type { RegistryModel } from '../../types';
+import { overflowTipFromText } from '../../overflowTip';
 
 export interface TierCooldown {
   until: string;
@@ -107,6 +108,7 @@ export function ModelTierList({ provider, models, value, onChange, keySet, model
         aria-checked={selected}
         onClick={() => onChange(m.name)}
         data-testid={`settings-model-${m.name}`}
+        {...overflowTipFromText()}
         className={`w-full flex items-center gap-2.5 px-3 py-2 text-left border-b border-gray-50 last:border-b-0 transition-colors ${
           selected ? 'bg-blue-50' : 'hover:bg-gray-50'
         }`}
@@ -117,8 +119,8 @@ export function ModelTierList({ provider, models, value, onChange, keySet, model
           }`}
         />
         <span className="flex-1 min-w-0">
-          <span className={`flex items-center gap-1.5 text-[13px] font-medium truncate ${paidRow ? 'text-gray-400' : 'text-gray-900'}`}>
-            {m.label}
+          <span className={`flex items-center gap-1.5 text-[13px] font-medium ${paidRow ? 'text-gray-400' : 'text-gray-900'}`}>
+            <span data-overflow-label="" className="min-w-0 truncate">{m.label}</span>
             {paidRow && <Lock size={11} className="shrink-0 text-gray-400" />}
           </span>
           {subtitle && <span className="block text-[11px] text-gray-500">{subtitle}</span>}

@@ -21,8 +21,8 @@
  */
 
 import type { HighlightColor, MessageHighlight } from '../types';
-import { HIGHLIGHT_COLORS } from '../types';
 import { showFlashGlow, scrollParentOf, type GlowTarget } from '../flashGlow';
+import { HIGHLIGHT_COLORS } from '../types';
 
 // Style names referenced by ::highlight() rules in index.css.
 const styleName = (color: HighlightColor) => `syflo-chat-hl-${color}`;
@@ -108,7 +108,6 @@ export function highlightAtPoint(
 
 const FORMULA_ATTR = 'data-syflo-hl';
 const FORMULA_LINKED_ATTR = 'data-syflo-hl-linked';
-const FORMULA_FLASH_ATTR = 'data-syflo-hl-flash';
 const FORMULA_PENDING_ATTR = 'data-syflo-hl-pending';
 
 export interface FormulaSpan {
@@ -171,9 +170,15 @@ function clearFormulaMarks(root: Node, ...attrs: string[]): void {
   const el = asElement(root);
   if (!el) return;
   const selector = attrs.map((a) => `[${a}]`).join(',');
+  // The measured underline offset belongs to the LINKED mark only. Clearing
+  // another mark (the flash, say) must leave it alone: the jump flash used to
+  // wipe it when it ended, and the bar of a still-linked formula dropped to
+  // the CSS fallback until the next commit — the line visibly moved after
+  // every return from the branched chat (user report 2026-11-21).
+  const clearUnderline = attrs.includes(FORMULA_LINKED_ATTR);
   for (const node of Array.from(el.querySelectorAll<HTMLElement>(selector))) {
     for (const attr of attrs) node.removeAttribute(attr);
-    node.style.removeProperty(UNDERLINE_VAR);
+    if (clearUnderline) node.style.removeProperty(UNDERLINE_VAR);
   }
 }
 
@@ -202,9 +207,37 @@ const UNDERLINE_OFFSET_PX = 3;
 // means the line belongs below the box.
 const UNDERLINE_THICKNESS_PX = 1;
 
+// A formula on its own line (a `$$` display formula, or an inline one that
+// markWideFormulas turned into a block) has no prose baseline to meet, and
+// the probe cannot measure one either: inserted before a block it lands in an
+// anonymous line box of its own, and its "baseline" depends on whatever
+// surrounds the formula — measured 2026-11-21 on the same display formula:
+// 31.7px right after opening the chat (bar above the box, clipped away by
+// the wrapper's overflow) and 8.7px after a jump (bar through the
+// descenders). Such a formula takes the prose rule's LOOK instead of its
+// geometry: on prose the line is the row right under the mark's last row
+// (pixel-measured 2026-11-21: mark rows 20–22, line row 23), so the bar goes
+// flush under the wash. The wash is the content box (background-clip), the
+// bar is positioned from the padding edge — the padding is the distance.
+function isBlockFormula(el: HTMLElement): boolean {
+  if (typeof getComputedStyle !== 'function') return false;
+  return getComputedStyle(el).display === 'block';
+}
+
+function setBlockUnderlineOffset(el: HTMLElement): void {
+  const padding = parseFloat(getComputedStyle(el).paddingBottom);
+  // jsdom reports '' — leave the CSS fallback alone.
+  if (!Number.isFinite(padding)) return;
+  el.style.setProperty(UNDERLINE_VAR, `${padding - UNDERLINE_THICKNESS_PX}px`);
+}
+
 function setUnderlineOffset(el: HTMLElement): void {
   const parent = el.parentNode;
   if (!parent || typeof el.getBoundingClientRect !== 'function') return;
+  if (isBlockFormula(el)) {
+    setBlockUnderlineOffset(el);
+    return;
+  }
   const probe = document.createElement('span');
   probe.style.cssText = 'display:inline-block;width:0;height:0;overflow:hidden';
   parent.insertBefore(probe, el);
@@ -495,23 +528,21 @@ export function clearPendingChatSelection(messageId: string): void {
 }
 
 // ─── Sprung-Flash (Highlights-Drawer) ────────────────────────────────────────
-// Nach einem Drawer-Sprung blinkt die MARKIERUNG selbst auf, nicht die ganze
-// Bubble (Nutzerkorrektur 2026-07-22) — und zwar in IHRER Farbe, wie beim
-// PDF (Nutzerkorrektur 2026-07-22, 2. Runde): pro Farbe ein eigener Stil
-// ::highlight(syflo-chat-hl-flash-<farbe>) in index.css. Das Blinken taktet
-// ChatArea per State-Toggle, weil ::highlight()-Pseudoelemente nicht
-// animierbar sind. priority hebt den Flash über die Farb-Stile, egal in
-// welcher Reihenfolge registriert wurde.
+// Nach einem Drawer-Sprung glüht die MARKIERUNG auf, nicht die ganze Bubble
+// (Nutzerkorrektur 2026-07-22) — in IHRER Farbe wie beim PDF: Halo um die
+// Silhouette UND Aufhellung der Fläche, beides aus den Overlay-Gruppen in
+// flashGlow.ts (Option `lift`). Die Markierung selbst animiert nichts mehr:
+// der frühere ::highlight-Flash lief über eine Custom Property auf der
+// Nachrichten-Zeile und kostete auf einer formelreichen Antwort 59 ms pro
+// Frame (2026-11-22) — die Fläche hinkte dem Halo hinterher und sprang am
+// Ende ab. Der Overlay-Lift läuft im Compositor und bleibt im Takt.
+//
+// Der Halo lebt hier und nicht in der Komponente, weil hier die Ranges
+// entstehen: `targets` liest bei jedem Frame diese Liste, und dieser Effekt
+// läuft bei JEDEM Commit neu — ein neu gebauter Markdown-DOM liefert also
+// frische Ranges, ohne dass der Halo neu startet.
 
-const flashStyleName = (color: HighlightColor) => `syflo-chat-hl-flash-${color}`;
 let flashOwner: string | null = null;
-let flashStyle: string | null = null;
-
-// Der Halo um die aufglühende Stelle — dieselbe Gruppe wie im PDF
-// (flashGlow.ts). Er lebt hier und nicht in der Komponente, weil hier die
-// Ranges entstehen: `targets` liest bei jedem Frame diese Liste, und dieser
-// Effekt läuft bei JEDEM Commit neu — ein neu gebauter Markdown-DOM liefert
-// also frische Ranges, ohne dass der Halo neu startet.
 let flashGlowKey: string | null = null;
 let flashGlowStop: (() => void) | null = null;
 let flashGlowTargets: GlowTarget[] = [];
@@ -528,41 +559,28 @@ export function paintFlashChatRange(
   root: Node,
   sel: { startOffset: number; endOffset: number; color: HighlightColor } | null,
 ): void {
-  clearFormulaMarks(root, FORMULA_FLASH_ATTR);
   if (!sel) {
     if (flashOwner === messageId) {
       flashOwner = null;
-      if (flashStyle && supportsCustomHighlights) CSS.highlights.delete(flashStyle);
-      flashStyle = null;
       stopFlashGlow();
     }
     return;
   }
   flashOwner = messageId;
-  const style = flashStyleName(sel.color);
-  if (flashStyle && flashStyle !== style && supportsCustomHighlights) {
-    CSS.highlights.delete(flashStyle);
-  }
-  // Same formula treatment as the static highlights: the box flashes as one
-  // element, the prose around it as ranges.
+  // Same formula treatment as the static highlights: the box is one target
+  // with its full painted height, the prose around it comes as ranges — else
+  // the halo would run around the prose and cut the formula in the middle.
   const spans = formulaSpans(root);
-  const ranges: Range[] = [];
   const targets: GlowTarget[] = [];
   for (const span of spans) {
-    if (touches(span, sel.startOffset, sel.endOffset)) {
-      span.el.setAttribute(FORMULA_FLASH_ATTR, sel.color);
-      // Die Formel ist EIN Kasten und gehört mit ihrer vollen Höhe in die
-      // Silhouette — sonst liefe der Halo um die Prosa herum und schnitte
-      // die Formel in der Mitte aus.
-      targets.push(span.el);
-    }
+    if (touches(span, sel.startOffset, sel.endOffset)) targets.push(span.el);
   }
   for (const [start, end] of offsetsOutsideFormulas(sel.startOffset, sel.endOffset, spans)) {
     const range = rangeFromOffsets(root, start, end);
-    if (range) ranges.push(range);
+    if (range) targets.push(range);
   }
-  flashGlowTargets = [...targets, ...ranges];
-  // Der Halo startet EINMAL pro Sprung. Ohne diesen Schlüssel würde jeder
+  flashGlowTargets = targets;
+  // Der Flash startet EINMAL pro Sprung. Ohne diesen Schlüssel würde jeder
   // Re-Render währenddessen die Animation von vorn beginnen lassen — dieser
   // Effekt hat bewusst keine Dependency-Liste.
   const key = `${messageId}|${sel.startOffset}|${sel.endOffset}|${sel.color}`;
@@ -573,24 +591,13 @@ export function paintFlashChatRange(
       targets: () => flashGlowTargets,
       color: sel.color,
       clip: scrollParentOf(root),
+      lift: true,
     });
-  }
-  if (!supportsCustomHighlights) return;
-  if (ranges.length > 0) {
-    const highlight = new Highlight(...ranges);
-    highlight.priority = 2;
-    CSS.highlights.set(style, highlight);
-    flashStyle = style;
-  } else {
-    CSS.highlights.delete(style);
-    flashStyle = null;
   }
 }
 
 export function clearFlashChatRange(messageId: string): void {
   if (flashOwner !== messageId) return;
   flashOwner = null;
-  if (flashStyle && supportsCustomHighlights) CSS.highlights.delete(flashStyle);
-  flashStyle = null;
   stopFlashGlow();
 }

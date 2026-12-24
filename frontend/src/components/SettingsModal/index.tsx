@@ -14,7 +14,7 @@
  */
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { X, Loader2, Eye, EyeOff, Check, ExternalLink, Info, Palette, Cpu, ScrollText, Languages, Mic, Search } from 'lucide-react';
+import { X, Loader2, Eye, EyeOff, Check, ExternalLink, Info, Palette, Cpu, ScrollText, Languages, Mic, Search, SpellCheck } from 'lucide-react';
 import { api } from '../../api';
 import { ModelTierList, type TierCooldown } from './ModelTierList';
 import { LocalLibrary } from './LocalLibrary';
@@ -22,6 +22,7 @@ import { THEMES, applyTheme, getStoredTheme, type ThemeId } from '../../theme';
 import { APP_LANGUAGES, setAppLanguage, useAppLanguage } from '../../appLanguage';
 import { useStrings } from '../../strings';
 import type { CloudProvider, LLMProvider, OllamaModelInfo, Registry, Settings, UsageSummary } from '../../types';
+import { overflowTipFromText } from '../../overflowTip';
 
 export type SettingsTab = 'appearance' | 'model' | 'search' | 'language' | 'instructions';
 
@@ -137,6 +138,9 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
   // gelangen (und würden per KV-Cache alle Chat-Warm-ups entwerten).
   const [instructions, setInstructions] = useState('');
   const [instructionsEnabled, setInstructionsEnabled] = useState(true);
+  // Question correction (ADR-0019): mirrors the saved value; the switch
+  // saves on click and the answer re-applies it.
+  const [correctionEnabled, setCorrectionEnabled] = useState(false);
 
   const applySettings = (s: Settings) => {
     setProvider(s.llm_provider);
@@ -149,6 +153,7 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
     });
     setInstructions(s.custom_instructions);
     setInstructionsEnabled(s.custom_instructions_enabled);
+    setCorrectionEnabled(Boolean(s.question_correction_enabled));
     setOriginal(s);
   };
 
@@ -278,6 +283,26 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
     }
   };
 
+  // The correction switch saves ALONE (same rule as the search key): it must
+  // never resend the provider or the model alongside. The switch flips at
+  // once and flips back if the save fails.
+  const handleToggleCorrection = async () => {
+    const next = !correctionEnabled;
+    setCorrectionEnabled(next);
+    setSaving(true);
+    setError(null);
+    try {
+      const result = await api.updateSettings({ question_correction_enabled: next });
+      applySettings(result);
+      onSaved?.(result);
+    } catch (err) {
+      setCorrectionEnabled(!next);
+      setError(err instanceof Error ? err.message : S.errors.saveFailed);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   // The search tab's own Save — it sends the key ALONE, never the provider or
   // the model alongside it. A tab that resaves things the reader did not touch
   // is a tab that can undo their last change by accident.
@@ -393,6 +418,7 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
                   // The ring enters the dialog on the ACTIVE tab — the same
                   // "here you are" convention the sidebar's open chat row uses.
                   data-focus-active={isActive ? 'true' : undefined}
+                  {...overflowTipFromText()}
                   className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors text-left ${
                     isActive
                       ? 'bg-blue-50 text-blue-700'
@@ -400,7 +426,7 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
                   }`}
                 >
                   <Icon size={14} className="shrink-0" />
-                  <span className="min-w-0 truncate" title={t.label}>{t.label}</span>
+                  <span data-overflow-label="" className="min-w-0 truncate">{t.label}</span>
                   {/* Grüner Punkt am Model-Tab: hier lebt das aktive Modell */}
                   {t.id === 'model' && original && (
                     <span
@@ -491,25 +517,46 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
                           );
                         })}
                       </div>
-                      <p className="mt-2 text-[11px] text-gray-500 leading-relaxed">
-                        {S.language.note}
-                      </p>
                     </div>
 
+                    {/* Question correction (ADR-0019, mockup-german-correction
+                        §03 A2): ONE switch, no language of its own — the
+                        correction follows the App language above. No
+                        explanatory text (TASTE §2, 2026-12-05: "Zu viele
+                        Worte hier"). Applies instantly like the language
+                        tiles: a toggle that waits for a Save button reads as
+                        broken. */}
                     <div>
-                      <div className="flex items-center gap-2 text-xs font-semibold text-gray-700 uppercase tracking-wider mb-2">
-                        <Info size={13} className="text-gray-400 shrink-0" />
-                        {S.language.howTitle}
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-gray-700 uppercase tracking-wider">
+                          <SpellCheck size={13} className="text-gray-400 shrink-0" />
+                          {S.language.correction}
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={correctionEnabled}
+                          aria-label={S.language.correctionAria}
+                          disabled={saving || !original}
+                          onClick={() => void handleToggleCorrection()}
+                          data-testid="question-correction-switch"
+                          className={`relative w-[30px] h-[18px] rounded-full transition-colors shrink-0 disabled:opacity-50 ${
+                            correctionEnabled ? 'bg-blue-600' : 'bg-gray-300'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 w-3.5 h-3.5 rounded-full bg-white transition-all ${
+                              correctionEnabled ? 'left-[14px]' : 'left-0.5'
+                            }`}
+                          />
+                        </button>
                       </div>
-                      <p className="text-[11px] text-gray-500 leading-relaxed">
-                        {S.language.howNote}
-                      </p>
                     </div>
 
                     {/* Diktat: bewusst read-only — Auto-Detect ist per ADR-0004
                         festgelegt, hier gibt es nichts zu konfigurieren. */}
                     <div>
-                      <div className="flex items-center justify-between mb-2">
+                      <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2 text-xs font-semibold text-gray-700 uppercase tracking-wider">
                           <Mic size={13} className="text-gray-400 shrink-0" />
                           {S.language.dictation}
@@ -518,9 +565,6 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
                           {S.language.dictationBadge}
                         </span>
                       </div>
-                      <p className="text-[11px] text-gray-500 leading-relaxed">
-                        {S.language.dictationNote}
-                      </p>
                     </div>
                   </>
                 ) : tab === 'instructions' ? (
@@ -624,8 +668,9 @@ export function SettingsModal({ open, onClose, onSaved, initialTab = 'appearance
                             <span
                               data-testid="settings-search-key-chip"
                               className="flex-1 min-w-0 inline-flex items-center px-3 py-2 rounded-lg bg-gray-100 font-mono text-sm text-gray-700"
+                              {...overflowTipFromText()}
                             >
-                              <span className="truncate">
+                              <span data-overflow-label="" className="truncate">
                                 {original.tavily_api_key_hint ?? S.search.keyMasked}
                               </span>
                             </span>

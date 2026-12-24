@@ -5,7 +5,10 @@
  * Varianten 1+3): Header-Button mit Popover + schwebender Prev/Next-Stepper.
  * Die pure Ableitungs-/Scroll-Spy-Logik ist in questionNav.test.ts abgedeckt;
  * hier geht es um sichtbares Verhalten der Komponenten und die Integration
- * in die ChatArea (Sprung + Flash, Overflow-Sichtbarkeit, Shortcuts).
+ * in die ChatArea (Sprung + Flash, Overflow-Sichtbarkeit, Shortcuts). Seit
+ * 2026-11-20 sitzt die Liste in der ChatArea nicht mehr im Header-Button,
+ * sondern in der Fortschrittskante darunter (ProgressEdgeBar, testid
+ * chat-questions-*); der Header-Button wird nur noch als Bauteil getestet.
  */
 
 import { render, screen, fireEvent, act } from '@testing-library/react';
@@ -14,6 +17,7 @@ import { QuestionNavButton, QuestionStepper } from '../components/ChatArea/Quest
 import { ChatArea } from '../components/ChatArea';
 import type { QuestionEntry } from '../chat/questionNav';
 import type { ChatDetail } from '../types';
+import { OVERFLOW_TIP_DELAY_MS } from '../overflowTip';
 
 const entries = (n: number): QuestionEntry[] =>
   Array.from({ length: n }, (_, i) => ({
@@ -21,6 +25,19 @@ const entries = (n: number): QuestionEntry[] =>
     text: `Question number ${i + 1}?`,
     quoteOnly: false,
   }));
+
+/** Hovers a row and waits out the bubble's dwell (overflowTip.ts). */
+function hover(el: HTMLElement) {
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(el);
+    act(() => {
+      vi.advanceTimersByTime(OVERFLOW_TIP_DELAY_MS);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe('QuestionNavButton (Header-Popover)', () => {
   it('bleibt unter 2 Fragen unsichtbar', () => {
@@ -127,18 +144,25 @@ const defaultProps = {
 describe('ChatArea-Integration', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('Popover-Klick scrollt zur Frage — OHNE Aufblinken (Nutzerkorrektur 2026-07-22)', () => {
-    const scrollIntoView = vi.fn();
-    window.HTMLElement.prototype.scrollIntoView = scrollIntoView;
+  it('Popover-Klick parkt die Frage OBEN (12 px Luft, Nutzerkorrektur 2026-11-22) — OHNE Aufblinken (2026-07-22)', () => {
+    const scrollTo = vi.fn();
+    window.HTMLElement.prototype.scrollTo = scrollTo as unknown as HTMLElement['scrollTo'];
     render(<ChatArea chat={twoQuestionChat} {...defaultProps} />);
-    fireEvent.click(screen.getByTestId('question-nav-button'));
+    const container = screen.getByTestId('chat-scroll-container');
+    const row = screen.getByTestId('message-row-m1');
+    // Frage liegt 300 px unter der Oberkante des Containers, der steht bei
+    // scrollTop 100 → Ziel ist 100 + 300 - 12 = 388.
+    container.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+    row.getBoundingClientRect = () => ({ top: 300 }) as DOMRect;
+    Object.defineProperty(container, 'scrollTop', { value: 100, configurable: true, writable: true });
+    fireEvent.click(screen.getByTestId('chat-questions-bar'));
 
     vi.useFakeTimers();
     try {
-      fireEvent.click(screen.getByTestId('question-nav-item-m1'));
-      const row = screen.getByTestId('message-row-m1');
-      const target = scrollIntoView.mock.instances.at(-1) as unknown as HTMLElement;
-      expect(row.contains(target)).toBe(true);
+      fireEvent.click(screen.getByTestId('chat-questions-item-0'));
+      const call = scrollTo.mock.calls.at(-1)?.[0] as ScrollToOptions;
+      expect(scrollTo.mock.instances.at(-1)).toBe(container);
+      expect(call.top).toBe(388);
       // Kein Flash — weder sofort noch nach Scroll-Ruhe.
       act(() => {
         vi.advanceTimersByTime(200);
@@ -146,8 +170,32 @@ describe('ChatArea-Integration', () => {
       expect(row).not.toHaveAttribute('data-flash');
     } finally {
       vi.useRealTimers();
-      window.HTMLElement.prototype.scrollIntoView = () => {};
+      delete (window.HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
     }
+  });
+
+  it('Leiste zeigt die ganze Frage als Kurzinfo, sobald sie abgeschnitten ist (Nutzerwunsch 2026-11-21)', () => {
+    render(<ChatArea chat={twoQuestionChat} {...defaultProps} />);
+    const bar = screen.getByTestId('chat-questions-bar');
+    const label = screen.getByTestId('chat-questions-current');
+
+    // jsdom misst 0/0 — nichts abgeschnitten: Hover bewaffnet keine Blase.
+    hover(bar);
+    expect(bar.getAttribute('data-tip')).toBeNull();
+
+    // Beschriftung breiter als ihr Kasten: Hover zeigt den vollen Text,
+    // breit umbrechend und unter der Leiste.
+    Object.defineProperty(label, 'scrollWidth', { value: 600, configurable: true });
+    Object.defineProperty(label, 'clientWidth', { value: 300, configurable: true });
+    hover(bar);
+    expect(bar.getAttribute('data-tip')).toBe(label.textContent);
+    expect(bar.getAttribute('data-tip-wrap')).toBe('wide');
+    // Placed fixed by the helper, so no scroll box can clip it.
+    expect(bar.hasAttribute('data-tip-fixed')).toBe(true);
+
+    // Menü öffnen nimmt die Blase weg — das Menü zeigt den Text selbst.
+    fireEvent.click(bar);
+    expect(bar.getAttribute('data-tip')).toBeNull();
   });
 
   it('Stepper ist ohne Überlauf unsichtbar', () => {
@@ -162,20 +210,24 @@ describe('ChatArea-Integration', () => {
     expect(screen.getByTestId('question-stepper')).toBeInTheDocument();
   });
 
-  it('Alt+↑ scrollt zur vorherigen Frage', () => {
-    const scrollIntoView = vi.fn();
-    window.HTMLElement.prototype.scrollIntoView = scrollIntoView;
+  it('Alt+↑ scrollt zur vorherigen Frage — an die Oberkante', () => {
+    const scrollTo = vi.fn();
+    window.HTMLElement.prototype.scrollTo = scrollTo as unknown as HTMLElement['scrollTo'];
     try {
       render(<ChatArea chat={twoQuestionChat} {...defaultProps} />);
-      const callsBefore = scrollIntoView.mock.calls.length;
+      const container = screen.getByTestId('chat-scroll-container');
+      const row = screen.getByTestId('message-row-m1');
+      container.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+      row.getBoundingClientRect = () => ({ top: 50 }) as DOMRect;
+      const callsBefore = scrollTo.mock.calls.length;
       // jsdom-Layout: alle Oberkanten sind 0 → die letzte Frage gilt als
       // aktuell, Alt+↑ springt also zur ersten.
       fireEvent.keyDown(window, { key: 'ArrowUp', altKey: true });
-      expect(scrollIntoView.mock.calls.length).toBe(callsBefore + 1);
-      const target = scrollIntoView.mock.instances.at(-1) as unknown as HTMLElement;
-      expect(screen.getByTestId('message-row-m1').contains(target)).toBe(true);
+      expect(scrollTo.mock.calls.length).toBe(callsBefore + 1);
+      expect(scrollTo.mock.instances.at(-1)).toBe(container);
+      expect((scrollTo.mock.calls.at(-1)?.[0] as ScrollToOptions).top).toBe(50 - 12);
     } finally {
-      window.HTMLElement.prototype.scrollIntoView = () => {};
+      delete (window.HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
     }
   });
 
@@ -186,10 +238,10 @@ describe('ChatArea-Integration', () => {
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600);
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
     render(<ChatArea chat={childChat} {...defaultProps} />);
-    expect(screen.getByTestId('question-nav-button')).toHaveTextContent('2 questions');
+    expect(screen.getByTestId('chat-questions-counter')).toHaveTextContent(/\/ 2$/);
     expect(screen.getByTestId('question-stepper')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('question-nav-button'));
-    expect(screen.getByTestId('question-nav-popover')).toHaveTextContent('First question?');
+    fireEvent.click(screen.getByTestId('chat-questions-bar'));
+    expect(screen.getByTestId('chat-questions-menu')).toHaveTextContent('First question?');
   });
 
   it('Alt+↑ bleibt stumm, solange der Composer fokussiert ist', () => {

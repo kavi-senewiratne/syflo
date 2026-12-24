@@ -40,6 +40,8 @@ vi.mock('../api', () => {
     StreamFailedError: class StreamFailedError extends Error {},
     api: {
       getTree: vi.fn(),
+      listAllNotes: vi.fn().mockResolvedValue([]),
+      listChatNotes: vi.fn().mockResolvedValue([]),
       getSettings: vi.fn(),
       warmupChat: vi.fn().mockResolvedValue(undefined),
       getOllamaModels: vi.fn().mockResolvedValue([]),
@@ -58,6 +60,8 @@ vi.mock('../api', () => {
       renameChat: vi.fn(),
       sendMessageStream: vi.fn(),
       explainWord: vi.fn(),
+      getHighlightDefinition: vi.fn(),
+      saveHighlightDefinition: vi.fn(),
       passageTitle: vi.fn().mockResolvedValue({ title: null, quote: null }),
       listHighlights: vi.fn(),
       listMessageHighlights: vi.fn(),
@@ -366,6 +370,18 @@ describe('App — loading a web page', () => {
 });
 
 describe('App — selections and marks through the bridge', () => {
+  // User report 2026-12-02: over the HTML source the popup only closed on its X,
+  // because a click inside the frame never reaches the document's click-outside.
+  it('a mousedown in the page closes the popup, without a clear-selection back to the page', async () => {
+    const frame = await openHtmlChat();
+    fromPage(frame, selectionMsg);
+    expect(await screen.findByTestId('popup-color-section')).toBeInTheDocument();
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+    fromPage(frame, { type: 'pointer-down' });
+    await waitFor(() => expect(screen.queryByTestId('popup-color-section')).not.toBeInTheDocument());
+    expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'clear-selection' }), expect.anything());
+  });
+
   it('a selection in the page opens the usual popup with the colors and "Ask in chat"', async () => {
     const frame = await openHtmlChat();
     fromPage(frame, { type: 'section', heading: '1.2 Pendel', index: 1 });
@@ -468,7 +484,9 @@ describe('App — selections and marks through the bridge', () => {
     );
   });
 
-  it('a click on a mark opens the actions menu; recolor, delete and the linked chat work', async () => {
+  // Since 2026-11-20 (mockup-highlight-popup-full.html, variant B) the click
+  // opens the selection popup for the mark; a linked mark asks before it goes.
+  it('a click on a mark opens the popup; recolor, delete (after the question) and the linked chat work', async () => {
     const linked: HtmlHighlight = { ...mark, chatId: 'c2' };
     vi.mocked(api.listHtmlHighlights).mockResolvedValue([linked]);
     vi.mocked(api.updateHtmlHighlight).mockResolvedValue({ ...linked, color: 'blue' });
@@ -476,12 +494,17 @@ describe('App — selections and marks through the bridge', () => {
     await waitFor(() => expect(api.listHtmlHighlights).toHaveBeenCalled());
 
     fromPage(frame, { type: 'highlight-click', id: 'k1', rect: { left: 10, top: 20, width: 40, height: 14 } });
-    expect(await screen.findByText('Change color')).toBeInTheDocument();
+    expect(await screen.findByTestId('popup-delete-highlight')).toBeInTheDocument();
+    expect(screen.getByTestId('popup-open-linked-chat')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /^Reference/ }));
+    fireEvent.click(screen.getByRole('button', { name: /highlight as reference/i }));
     await waitFor(() => expect(api.updateHtmlHighlight).toHaveBeenCalledWith('k1', { color: 'blue' }));
+    expect(api.createHtmlHighlight).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByText('Delete highlight'));
+    fireEvent.click(screen.getByTestId('popup-delete-highlight'));
+    const dialog = await screen.findByTestId('delete-highlight-dialog');
+    expect(dialog).toHaveTextContent('The linked chat stays.');
+    fireEvent.click(screen.getByTestId('confirm-delete-highlight'));
     await waitFor(() => expect(api.deleteHtmlHighlight).toHaveBeenCalledWith('k1'));
   });
 
@@ -517,7 +540,7 @@ describe('App — selections and marks through the bridge', () => {
     fireEvent.click(quote);
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'scroll-to-anchor', anchor: mark.anchor }),
+        expect.objectContaining({ type: 'jump-to-anchor', anchor: mark.anchor }),
         ORIGIN,
       ),
     );

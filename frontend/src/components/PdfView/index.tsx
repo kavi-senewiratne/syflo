@@ -16,9 +16,12 @@
  * pdfDocument wrapper so pdf.js stays out of component tests.
  */
 
-import { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { drawJumpThread } from '../../jumpThread';
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, useLayoutEffect } from 'react';
 import { Minus, Plus, ChevronLeft, ChevronRight, FileText } from 'lucide-react';
-import { loadPdfDocument, type PdfDocumentHandle } from '../../pdf/pdfDocument';
+import { loadPdfDocument, type PdfDocumentHandle, type PdfOutlineEntry } from '../../pdf/pdfDocument';
+import { currentSectionIndex, edgePosition, edgeSegments, parentOf, type EdgeSegment } from '../../pdf/outline';
+import { ProgressEdgeBar } from '../ProgressEdgeBar';
 import {
   clearSelectionDragPoints,
   computeTightLineRects,
@@ -29,9 +32,14 @@ import {
   normalizeRectsToZoom,
 } from '../../pdf/selection';
 import { snapLiveSelectionToWords } from '../../selection/wordSnap';
-import type { Highlight, HighlightColor, HighlightRect, PaperCitation } from '../../types';
+import type { Bookmark, Highlight, HighlightColor, HighlightRect, PaperCitation } from '../../types';
+import { BookmarkSource } from '../BookmarkSource';
+import { BookmarkMark } from '../BookmarkMark';
+import { registerDropZone, type DropSpot } from '../../bookmark/dropZones';
+import { prefersReducedMotion } from '../../jumpThread';
 import { useStrings } from '../../strings';
-import { MathText, hasMath } from '../MathText';
+import { MathText, hasMath, plainMathText } from '../MathText';
+import { overflowTip } from '../../overflowTip';
 
 // Captured at mouseup time so the FloatingPopup can save a colored
 // highlight against the actual user selection (multi-line, column-aware).
@@ -45,14 +53,36 @@ export interface PdfHighlightSelection {
 // ruft scrollToHighlight, wenn eine PDF-Karte geklickt wird
 // (mockup-highlights-overview.html, Grill-Entscheidung 8: punktgenau + Flash).
 export interface PdfViewHandle {
-  scrollToHighlight: (highlightId: string) => void;
+  /** The bookmark's spot: roll it to the center and flash the mark (ADR-0022). */
+  scrollToBookmark: () => void;
+  /**
+   * Scroll the mark into view, then glow. With `from` (the element the jump
+   * was triggered on, e.g. the "Branched from" quote), a thread first leads
+   * the eye from there to the mark and the glow waits for it (jumpThread.ts).
+   */
+  scrollToHighlight: (highlightId: string, opts?: { from?: Element | null }) => void;
 }
 
 interface Props {
   pdfUrl: string;
   title?: string;
+  // Bookmark (ADR-0022): the tree's bookmark (the head symbol is filled for
+  // any kind; the margin mark is drawn for a PDF bookmark), the drop from
+  // the head symbol, the note, the owner's card, and the two ticks that open
+  // the note popover (after a drop here) and play the arrival film.
+  bookmark?: Bookmark | null;
+  onDropBookmark?: (spot: DropSpot) => void;
+  onJumpToBookmark?: () => void;
+  bookmarkEditTick?: number;
+  bookmarkArriveTick?: number;
+  /** Bumped when the card folds (chevron, Save, Escape): only the mark stays. */
+  bookmarkCloseTick?: number;
+  bookmarkCard?: React.ReactNode;
   // Persistent colored highlights, drawn as multi-rect overlays per page.
   highlights?: Highlight[];
+  // Highlights that carry a note: a 3 px bar in the deep tone before the
+  // first rect (design/mockup-note-marker.html F, 2026-11-20).
+  notedIds?: Set<string>;
   // Finishing a drag-selection inside a page (mouseup): receives the
   // captured selection, then onSelectionFinalized fires so the parent can
   // open the FloatingPopup — no right-click needed (user request 2026-07-31).
@@ -102,6 +132,17 @@ const HIGHLIGHT_GLOW_HEX: Record<HighlightColor, string> = {
   orange: '#EA580C',
 };
 
+// The two rules drawn ON the paper — the branch underline of a linked mark
+// and the dotted citation rule — are fixed ink like the five highlight
+// colors, not theme tokens: the page is white paper in every theme, and
+// the dark themes flip the gray scale, so `border-gray-900/50` came out as
+// pale green (#b7e8bc) on white in Matrix — a line nobody could see (user
+// report 2026-11-20). Same ink and opacity as the chat's linked underline
+// (index.css ::highlight(syflo-chat-hl-linked): ink 55 %); the citation
+// dots keep the light themes' gray-400.
+const PAPER_LINK_INK = 'rgba(15, 23, 42, 0.55)';
+const PAPER_CITATION_INK = '#99a1af';
+
 // Tailwind class per highlight color — same pastel palette as the
 // FloatingPopup swatches (mockup-popup-edit-labels.html).
 const HIGHLIGHT_BG_CLASS: Record<HighlightColor, string> = {
@@ -147,6 +188,30 @@ function stackedTextLines(a: HighlightRect, b: HighlightRect): boolean {
 }
 
 type UnderlineSegment = { left: number; top: number; width: number };
+
+/**
+ * Where the note edge goes, given the mark's left edge and the right edge of
+ * the previous glyph on that line (both in the same px space; -Infinity when
+ * the mark starts the line). The bar wants 3 px, ending 2 px before the mark.
+ * When the gap is tighter it narrows — never below 1.5 px — and keeps half a
+ * pixel of air to the glyph on each side; it never leaves the mark's side.
+ * `want` is the bar's full width: 3 px in a chat bubble; on paper 2 px at
+ * 100 % and growing with the zoom to 3 px (user: thinner on papers,
+ * 2026-11-20), because a 3 px bar beside 10 px type reads too heavy.
+ */
+export function noteEdgeGeometry(markLeft: number, prevGlyphRight: number, want = 3): { left: number; width: number } {
+  const WANT = want;
+  const AIR = 0.5;
+  const MIN = 1.5;
+  // Two px of air between bar and mark, whatever the bar's width.
+  const ideal = markLeft - 2 - WANT;
+  if (!Number.isFinite(prevGlyphRight) || prevGlyphRight + AIR <= ideal) return { left: ideal, width: WANT };
+  const gap = markLeft - prevGlyphRight;
+  const width = Math.max(MIN, Math.min(WANT, gap - 2 * AIR));
+  // Centre the narrowed bar in the gap; it may touch when the gap is tiny.
+  const left = prevGlyphRight + Math.max(AIR, (gap - width) / 2);
+  return { left, width };
+}
 
 function underlineSegments(rects: HighlightRect[]): UnderlineSegment[] {
   if (rects.length === 0) return [];
@@ -216,13 +281,13 @@ export function PdfView({
   onCaptureHighlight,
   onSelectionFinalized,
   onColorHighlightClick,
+  notedIds,
   citations,
   onCitationClick,
   onCitationHover,
   onVisibleCitationsChange,
   keepSelectionVisible,
-  ref,
-}: Props) {
+  ref, bookmark, onDropBookmark, onJumpToBookmark, bookmarkEditTick = 0, bookmarkArriveTick = 0, bookmarkCloseTick = 0, bookmarkCard }: Props) {
   const [doc, setDoc] = useState<PdfDocumentHandle | null>(null);
   const [error, setError] = useState<string | null>(null);
   // UI-Texte in der App language — re-rendert beim Sprachwechsel mit.
@@ -251,7 +316,7 @@ export function PdfView({
   // Page heights in PDF points, filled as pages render. Needed to flip a
   // rect from PDF user space (origin bottom-left) into CSS coordinates.
   const pageHeightsRef = useRef<Map<number, number>>(new Map());
-  const [, setPageHeights] = useState<Map<number, number>>(new Map());
+  const [pageHeights, setPageHeights] = useState<Map<number, number>>(new Map());
   // Stable identity: PdfPageView takes this as an effect dependency, so a new
   // function on every render would re-measure the page endlessly.
   const rememberPageHeight = useCallback((pageNumber: number, height: number) => {
@@ -286,12 +351,18 @@ export function PdfView({
     setDoc(null);
     setError(null);
     setCurrentPage(1);
+    setOutline([]);
     setTransientSelection(null);
     loadPdfDocument(pdfUrl)
       .then(h => {
         if (cancelled) { h.destroy?.(); return; }
         handle = h;
         setDoc(h);
+        // The paper's own bookmarks feed the progress edge; a PDF without
+        // them simply has no edge (the bar hides itself on an empty list).
+        h.getOutline?.()
+          .then((entries) => { if (!cancelled) setOutline(entries); })
+          .catch(() => { if (!cancelled) setOutline([]); });
       })
       .catch(err => {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Could not load PDF');
@@ -586,6 +657,64 @@ export function PdfView({
     };
   }, [doc]);
 
+  // Progress edge under the toolbar (design/mockup-pdf-outline.html §09,
+  // decision C6, 2026-11-20): the paper's sections from its bookmarks, the
+  // current one by scroll position, and how far along the top-level sections
+  // the reader is. Offsets are measured live from the page wrappers, so a
+  // zoom change or a page that just rendered (pageHeights) re-measures.
+  const [outline, setOutline] = useState<PdfOutlineEntry[]>([]);
+  const [edge, setEdge] = useState<{
+    active: number;
+    segments: EdgeSegment[];
+    segment: number;
+    fraction: number;
+  }>({ active: -1, segments: [], segment: -1, fraction: 0 });
+  const sectionOffsets = useCallback((): number[] | null => {
+    const container = containerRef.current;
+    if (!container) return null;
+    const containerTop = container.getBoundingClientRect().top - container.scrollTop;
+    return outline.map((entry) => {
+      const pageEl = pageRefs.current.get(entry.pageNumber);
+      if (!pageEl) return Number.POSITIVE_INFINITY;
+      return pageEl.getBoundingClientRect().top - containerTop + entry.top * zoom;
+    });
+  }, [outline, zoom]);
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !doc || outline.length === 0) return;
+    let raf: number | null = null;
+    const update = () => {
+      raf = null;
+      const offsets = sectionOffsets();
+      if (!offsets) return;
+      const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 2;
+      const active = currentSectionIndex(offsets, container.scrollTop, container.clientHeight, atBottom);
+      const segments = edgeSegments(outline, offsets, container.scrollHeight);
+      const pos = edgePosition(
+        segments, offsets, active, container.scrollTop, container.clientHeight, container.scrollHeight,
+      );
+      setEdge({ active, segments, segment: pos.segment, fraction: pos.fraction });
+    };
+    const onScroll = () => {
+      if (raf === null) raf = requestAnimationFrame(update);
+    };
+    update();
+    container.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', onScroll);
+      if (raf !== null) cancelAnimationFrame(raf);
+    };
+  }, [doc, outline, sectionOffsets, pageHeights]);
+  const jumpToSection = (index: number) => {
+    const entry = outline[index];
+    const container = containerRef.current;
+    const offsets = sectionOffsets();
+    if (!entry || !container || !offsets) return;
+    setCurrentPage(entry.pageNumber);
+    // A little air above the heading, so it does not sit glued to the edge.
+    container.scrollTo?.({ top: Math.max(0, offsets[index] - 12), behavior: 'smooth' });
+  };
+
   const goToPage = (page: number) => {
     if (!doc) return;
     const clamped = Math.min(Math.max(page, 1), doc.numPages);
@@ -599,15 +728,136 @@ export function PdfView({
   const [flashHighlightId, setFlashHighlightId] = useState<string | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const scrollSettleRafRef = useRef<number | null>(null);
+  const threadCancelRef = useRef<(() => void) | null>(null);
   useEffect(() => () => {
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     if (scrollSettleRafRef.current !== null) cancelAnimationFrame(scrollSettleRafRef.current);
+    threadCancelRef.current?.();
   }, []);
 
+  // ─── Bookmark (ADR-0022, mockup-resume.html §02/§03/§06) ───
+  const pdfBookmark = bookmark && bookmark.kind === 'pdf' ? bookmark : null;
+  const bmAnchor = pdfBookmark ? (pdfBookmark.anchor as { pageNumber: number; y: number }) : null;
+  const [bookmarkFlash, setBookmarkFlash] = useState(false);
+  const [bookmarkStage, setBookmarkStage] = useState<'idle' | 'card'>('idle');
+  const bookmarkTimersRef = useRef<number[]>([]);
+  const clearBookmarkTimers = () => {
+    for (const t of bookmarkTimersRef.current) window.clearTimeout(t);
+    bookmarkTimersRef.current = [];
+  };
+  useEffect(() => () => clearBookmarkTimers(), []);
+  // Another paper, or the bookmark gone: start over.
+  useEffect(() => {
+    setBookmarkStage('idle');
+    setBookmarkFlash(false);
+    clearBookmarkTimers();
+  }, [pdfUrl, pdfBookmark?.id]);
+  useEffect(() => {
+    // A drop opens the card right here — no roll, no flash (2026-12-14).
+    if (bookmarkEditTick > 0) setBookmarkStage('card');
+  }, [bookmarkEditTick]);
+  useEffect(() => {
+    if (bookmarkCloseTick > 0) setBookmarkStage('idle');
+  }, [bookmarkCloseTick]);
+  // Roll the mark's height to the center, wait for the scroll to settle,
+  // flash, then `then`. The page may not be mounted yet: poll up to 3 s.
+  const rollToBookmark = (then?: () => void) => {
+    const container = containerRef.current;
+    const a = bmAnchor;
+    if (!container || !a) return;
+    const reduced = prefersReducedMotion();
+    const startedAt = performance.now();
+    const go = () => {
+      const pageEl = pageRefs.current.get(a.pageNumber);
+      if (!pageEl) {
+        if (performance.now() - startedAt < 3000) requestAnimationFrame(go);
+        return;
+      }
+      setCurrentPage(a.pageNumber);
+      const pageTop = pageEl.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+      const target = pageTop + a.y * pageEl.getBoundingClientRect().height - container.clientHeight / 2;
+      container.scrollTo?.({ top: Math.max(0, target), behavior: reduced ? 'auto' : 'smooth' });
+      if (reduced) { then?.(); return; }
+      let lastTop = container.scrollTop;
+      let stable = 0;
+      const t0 = performance.now();
+      const tick = () => {
+        const top = container.scrollTop;
+        if (top === lastTop) stable++; else { stable = 0; lastTop = top; }
+        if (stable >= 3 || performance.now() - t0 > 2000) {
+          setBookmarkFlash(true);
+          bookmarkTimersRef.current.push(window.setTimeout(() => { setBookmarkFlash(false); then?.(); }, FLASH_MS));
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    };
+    go();
+  };
+  useEffect(() => {
+    if (bookmarkArriveTick === 0 || !bmAnchor) return;
+    const container = containerRef.current;
+    if (container) container.scrollTop = 0;
+    clearBookmarkTimers();
+    setBookmarkStage('idle');
+    bookmarkTimersRef.current.push(window.setTimeout(() => rollToBookmark(() => setBookmarkStage('card')), prefersReducedMotion() ? 0 : 350));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookmarkArriveTick]);
+  // The drop zone: the page under the pointer (or the nearest one), the
+  // height snapped to the gap between two text lines of that page — the
+  // bookmark lands between paragraphs, not through a line of text.
+  useEffect(() => {
+    if (!onDropBookmark) return;
+    return registerDropZone((point) => {
+      const container = containerRef.current;
+      if (!container) return null;
+      const box = container.getBoundingClientRect();
+      if (point.x < box.left || point.x > box.right || point.y < box.top || point.y > box.bottom) return null;
+      let best: { n: number; rect: DOMRect; d: number } | null = null;
+      for (const [n, el] of pageRefs.current) {
+        const rect = el.getBoundingClientRect();
+        const d = point.y < rect.top ? rect.top - point.y : point.y > rect.bottom ? point.y - rect.bottom : 0;
+        if (!best || d < best.d) best = { n, rect, d };
+      }
+      if (!best || best.rect.height === 0) return null;
+      const { n, rect } = best;
+      const pageEl = pageRefs.current.get(n)!;
+      // Text rows of the page: spans grouped by top; gaps = the middles.
+      const spans = Array.from(pageEl.querySelectorAll<HTMLElement>('.textLayer span'));
+      const rows: { top: number; bottom: number }[] = [];
+      for (const sp of spans) {
+        const r = sp.getBoundingClientRect();
+        if (r.height <= 0 || r.width <= 0) continue;
+        const last = rows[rows.length - 1];
+        if (last && Math.abs(last.top - r.top) < 3) { last.bottom = Math.max(last.bottom, r.bottom); continue; }
+        rows.push({ top: r.top, bottom: r.bottom });
+      }
+      rows.sort((a, b) => a.top - b.top);
+      let yPx = Math.min(Math.max(point.y, rect.top), rect.bottom);
+      if (rows.length) {
+        const gaps = [rows[0].top - 2, ...rows.slice(0, -1).map((r, i) => (r.bottom + rows[i + 1].top) / 2), rows[rows.length - 1].bottom + 2];
+        let g = gaps[0];
+        for (const c of gaps) if (Math.abs(c - point.y) < Math.abs(g - point.y)) g = c;
+        yPx = Math.min(Math.max(g, rect.top), rect.bottom);
+      }
+      const y = Math.round(((yPx - rect.top) / rect.height) * 1000) / 1000;
+      return {
+        kind: 'pdf',
+        anchor: { pageNumber: n, y },
+        line: { left: rect.left, top: yPx, width: rect.width },
+        key: `pdf:${n}:${y}`,
+      };
+    });
+  }, [onDropBookmark]);
+
   useImperativeHandle(ref, () => ({
-    scrollToHighlight: (highlightId: string) => {
+    scrollToBookmark: () => rollToBookmark(),
+    scrollToHighlight: (highlightId: string, opts?: { from?: Element | null }) => {
       const h = (highlights ?? []).find((x) => x.id === highlightId);
       if (!h) return;
+      threadCancelRef.current?.();
+      threadCancelRef.current = null;
       setCurrentPage(h.pageNumber);
       const container = containerRef.current;
       const pageEl = pageRefs.current.get(h.pageNumber);
@@ -620,10 +870,28 @@ export function PdfView({
         const target = pageTopInContainer + rectTop - container.clientHeight / 2;
         container.scrollTo?.({ top: Math.max(0, target), behavior: 'smooth' });
       }
-      const startFlash = () => {
+      const startGlow = () => {
         setFlashHighlightId(highlightId);
         if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
         flashTimerRef.current = window.setTimeout(() => setFlashHighlightId(null), FLASH_MS);
+      };
+      // The hand-off before the glow (user report 2026-11-20: the glow ran
+      // while the eyes were still on the link in the chat). Only once the
+      // page stands still — the thread is measured a single time.
+      const from = opts?.from;
+      const startFlash = () => {
+        if (!from || !container) {
+          startGlow();
+          return;
+        }
+        threadCancelRef.current = drawJumpThread({
+          from,
+          to: () => Array.from(container.querySelectorAll(`[data-testid="pdf-color-highlight-${highlightId}"]`)),
+          onArrive: () => {
+            threadCancelRef.current = null;
+            startGlow();
+          },
+        });
       };
       // Erst scrollen, DANN aufglühen (Nutzer-Report 2026-08-15). Vorher lief
       // beides gleichzeitig los: der Glow begann, während die Seite noch fuhr,
@@ -676,9 +944,9 @@ export function PdfView({
       className="syflo-pdf-pane flex-1 flex flex-col min-w-0 overflow-hidden bg-gray-100">
       {/* Toolbar */}
       <div className="flex items-center gap-3 px-4 py-2 bg-white border-b border-gray-200 shrink-0">
-        <div className="flex items-center gap-2 min-w-0 flex-1 text-sm text-gray-700">
+        <div className="flex items-center gap-2 min-w-0 flex-1 text-sm text-gray-700" {...overflowTip(plainMathText(title || 'PDF'))}>
           <FileText size={15} className="text-gray-400 shrink-0" />
-          <span className={title && hasMath(title) ? 'syflo-math-fade' : 'truncate'}><MathText text={title || 'PDF'} /></span>
+          <span data-overflow-label="" className={title && hasMath(title) ? 'syflo-math-fade' : 'truncate'}><MathText text={title || 'PDF'} /></span>
         </div>
         <div className="flex items-center gap-1 bg-gray-50 border border-gray-200 rounded-lg px-1 py-0.5">
           <button
@@ -726,7 +994,40 @@ export function PdfView({
             <ChevronRight size={14} />
           </button>
         </div>
+        {/* The bookmark symbol, LAST at the right end (ADR-0022 §00 A). */}
+        {onDropBookmark && (
+          <BookmarkSource
+            active={Boolean(bookmark)}
+            onDrop={onDropBookmark}
+            onJump={onJumpToBookmark}
+            focusItem="pdf-bookmark"
+            testId="pdf-bookmark-source"
+          />
+        )}
       </div>
+
+      {outline.length > 0 && (
+        <ProgressEdgeBar
+          id="pdf-outline"
+          items={outline.map((entry, i) => ({
+            key: `${i}-${entry.pageNumber}-${entry.title}`,
+            label: hasMath(entry.title) ? <MathText text={entry.title} /> : entry.title,
+            text: entry.title,
+            level: entry.level,
+          }))}
+          activeIndex={edge.active}
+          parentIndex={(() => {
+            const parent = parentOf(outline, edge.active);
+            return parent ? outline.indexOf(parent) : undefined;
+          })()}
+          segments={edge.segments}
+          activeSegment={edge.segment}
+          segmentFraction={edge.fraction}
+          counter={`${edge.segment + 1} / ${edge.segments.length}`}
+          menuLabel={S.outline}
+          onJump={jumpToSection}
+        />
+      )}
 
       {/* Pages */}
       <div
@@ -765,8 +1066,20 @@ export function PdfView({
                     : null
                 }
                 onColorHighlightClick={onColorHighlightClick}
+                notedIds={notedIds}
                 citations={(citations ?? []).filter((c) => c.pageNumber === n)}
                 onPageHeight={rememberPageHeight}
+                bookmarkSlot={
+                  bmAnchor && pdfBookmark && bmAnchor.pageNumber === n ? (
+                    <BookmarkMark
+                      top={`${bmAnchor.y * 100}%`}
+                      hangUp={bmAnchor.y > 0.62}
+                      flash={bookmarkFlash}
+                      card={bookmarkStage === 'card' ? bookmarkCard : undefined}
+                      onToggle={() => setBookmarkStage((st) => (st === 'card' ? 'idle' : 'card'))}
+                    />
+                  ) : null
+                }
                 registerPage={(el) => {
                   if (el) pageRefs.current.set(n, el);
                   else pageRefs.current.delete(n);
@@ -790,11 +1103,14 @@ function PdfPageView({
   flashHighlightId,
   transientRects,
   onColorHighlightClick,
+  notedIds,
   registerPage,
   citations,
   onPageHeight,
   isFocusItem,
+  bookmarkSlot,
 }: {
+  bookmarkSlot?: React.ReactNode;
   doc: PdfDocumentHandle;
   pageNumber: number;
   zoom: number;
@@ -805,6 +1121,7 @@ function PdfPageView({
   flashHighlightId: string | null;
   transientRects: HighlightRect[] | null;
   onColorHighlightClick?: (highlight: Highlight, e: React.MouseEvent) => void;
+  notedIds?: Set<string>;
   registerPage: (el: HTMLDivElement | null) => void;
   // Citation marks on THIS page, in PDF user space.
   citations?: PaperCitation[];
@@ -839,9 +1156,65 @@ function PdfPageView({
       await doc.renderPage(pageNumber, canvas, zoom);
       if (cancelled || !layer) return;
       await doc.renderTextLayer?.(pageNumber, layer, zoom);
+      if (!cancelled) setTextLayerTick((t) => t + 1);
     })();
     return () => { cancelled = true; };
   }, [doc, pageNumber, zoom]);
+
+  // Note edges (design/mockup-note-marker.html F, 3 px, 2026-11-20): the bar
+  // stands right before the mark's first rect — ALWAYS next to the mark
+  // (user correction 2026-11-20: a bar at the line start was "not next to
+  // the highlight"). Justified paper text leaves ~2.5 px between words,
+  // where a 3 px bar would cover the previous glyph (measured 2.4 px on the
+  // Safety Filter paper); so the bar gives way: it slides into the gap and
+  // narrows, down to 1.5 px, with half a pixel of air on each side. The
+  // previous glyph's edge comes from the text layer.
+  const [textLayerTick, setTextLayerTick] = useState(0);
+  const [noteEdgeLefts, setNoteEdgeLefts] = useState<Record<string, { left: number; width: number }>>({});
+  useLayoutEffect(() => {
+    const layer = textLayerRef.current;
+    const noted = (highlights ?? []).filter((h) => notedIds?.has(h.id) && h.rects.length > 0);
+    if (!layer || noted.length === 0) {
+      setNoteEdgeLefts((prev) => (Object.keys(prev).length ? {} : prev));
+      return;
+    }
+    const layerRect = layer.getBoundingClientRect();
+    const next: Record<string, { left: number; width: number }> = {};
+    for (const h of noted) {
+      const r = h.rects[0];
+      const left = r.left * zoom;
+      const top = r.top * zoom;
+      const midY = top + (r.height * zoom) / 2;
+      let prevRight = -Infinity;
+      for (const span of layer.querySelectorAll('span')) {
+        const sr = span.getBoundingClientRect();
+        const sTop = sr.top - layerRect.top;
+        const sBottom = sr.bottom - layerRect.top;
+        if (midY < sTop || midY > sBottom) continue;
+        // A rotated run (the arXiv stamp down the margin) spans the whole
+        // page height and would pull the line start to the page edge.
+        if (sr.height > r.height * zoom * 2.5) continue;
+        const tn = span.firstChild;
+        if (!tn || tn.nodeType !== Node.TEXT_NODE) continue;
+        const text = tn.textContent ?? '';
+        const range = document.createRange();
+        for (let i = 0; i < text.length; i++) {
+          if (text[i].trim() === '') continue;
+          range.setStart(tn, i);
+          range.setEnd(tn, i + 1);
+          const g = range.getBoundingClientRect();
+          const gRight = g.right - layerRect.left;
+          if (gRight <= left + 0.5 && gRight > prevRight) prevRight = gRight;
+        }
+      }
+      next[h.id] = noteEdgeGeometry(left, prevRight, Math.min(3, Math.max(2, 2 * zoom)));
+    }
+    setNoteEdgeLefts((prev) => {
+      const keys = Object.keys(next);
+      if (keys.length === Object.keys(prev).length && keys.every((k) => prev[k]?.left === next[k].left && prev[k]?.width === next[k].width)) return prev;
+      return next;
+    });
+  }, [highlights, notedIds, zoom, textLayerTick]);
 
   return (
     <div
@@ -855,6 +1228,7 @@ function PdfPageView({
       className="relative isolate overflow-hidden bg-white rounded shadow-md w-fit"
     >
       <canvas ref={canvasRef} className="block rounded" data-testid="pdf-page-canvas" />
+      {bookmarkSlot}
       {/* `textLayer` class triggers pdf.js's positioning CSS (imported in
           pdfDocument.ts). Without it the spans aren't absolutely positioned
           and the selection appears offset from the visible text. */}
@@ -899,7 +1273,7 @@ function PdfPageView({
               key={`cite-${idx}`}
               aria-hidden="true"
               data-testid={`pdf-citation-${c.anchor}`}
-              className="absolute pointer-events-none border-b border-dotted border-gray-400"
+              className="absolute pointer-events-none border-b border-dotted"
               style={{
                 left: x0 * zoom,
                 // PDF user space has its origin bottom-left; CSS counts down
@@ -910,6 +1284,7 @@ function PdfPageView({
                 width: (x1 - x0) * zoom,
                 height: 0,
                 zIndex: 2,
+                borderBottomColor: PAPER_CITATION_INK,
               }}
             />
           );
@@ -973,6 +1348,26 @@ function PdfPageView({
           full width. Its own layer — hanging it off the rects made a formula
           look like a staircase, because a formula is many rects but ONE
           line. Not clickable; the colored rect underneath takes the click. */}
+      {/* Note edge: 5 px before the first rect when the word gap allows,
+          otherwise at the line start — see the effect above. */}
+      {highlights
+        .filter((h) => notedIds?.has(h.id) && h.rects.length > 0)
+        .map((h) => (
+          <div
+            key={`note-edge-${h.id}`}
+            aria-hidden="true"
+            data-testid={`pdf-note-edge-${h.id}`}
+            className="absolute pointer-events-none rounded-[1px]"
+            style={{
+              left: noteEdgeLefts[h.id]?.left ?? h.rects[0].left * zoom - 5,
+              top: h.rects[0].top * zoom,
+              width: noteEdgeLefts[h.id]?.width ?? Math.min(3, Math.max(2, 2 * zoom)),
+              height: h.rects[0].height * zoom,
+              background: HIGHLIGHT_GLOW_HEX[h.color],
+              zIndex: 5,
+            }}
+          />
+        ))}
       {highlights
         .filter((h) => h.chatId)
         .flatMap((h) =>
@@ -981,13 +1376,14 @@ function PdfPageView({
               key={`ul-${h.id}-${idx}`}
               aria-hidden="true"
               data-testid={`pdf-highlight-underline-${h.id}`}
-              className="absolute pointer-events-none border-t border-gray-900/50"
+              className="absolute pointer-events-none border-t"
               style={{
                 left: s.left * zoom,
                 top: s.top * zoom,
                 width: s.width * zoom,
                 height: 0,
                 zIndex: 5,
+                borderTopColor: PAPER_LINK_INK,
               }}
             />
           )),

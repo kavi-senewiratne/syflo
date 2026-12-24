@@ -181,6 +181,33 @@ describe('POST /api/explain – shares the conversation prefix (chatId)', () => 
     expect(calledWith.tools).toBeDefined();
   });
 
+  // Bug 2026-11-20: with custom instructions ("append a '🇩🇪 Dein Deutsch'
+  // block to every answer") the definition popup showed that block too. The
+  // context path had the tail REMINDER right before the define question.
+  it('leaves the custom-instructions reminder out and opts out of the front copy', async () => {
+    const { setSetting } = require('../llm');
+    setSetting(db, 'custom_instructions', 'Append a "Dein Deutsch" block to every answer.');
+    const chatId = await createChat();
+    mockCreate.mockResolvedValue({
+      choices: [{ message: { content: 'A prefix is the shared beginning.' } }],
+    });
+
+    const res = await request(app)
+      .post('/api/explain')
+      .send({ word: 'prefix', chatId, language: 'de' });
+
+    expect(res.status).toBe(200);
+    const { messages } = mockCreate.mock.calls[0][0];
+    // Front copy stays (byte-identical prefix for the KV cache) …
+    expect(messages[0].content).toContain('Dein Deutsch');
+    // … but no REMINDER system message anywhere after it.
+    expect(messages.slice(1).some(m => /REMINDER/.test(m.content))).toBe(false);
+    // The define question itself names the opt-out.
+    const last = messages[messages.length - 1];
+    expect(last.role).toBe('user');
+    expect(last.content).toMatch(/ignore .* custom instructions/i);
+  });
+
   it('falls back to the standalone prompt when the model returns no content', async () => {
     const chatId = await createChat();
     mockCreate

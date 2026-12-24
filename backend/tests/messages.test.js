@@ -578,6 +578,41 @@ describe('POST /api/chats/:chatId/messages – streaming', () => {
     expect(chatRes.body.title).toBe('Energie und OOV');
   });
 
+  it('names the language of a German branch question first and last in the user turn (2026-11-22)', async () => {
+    // A branch question is the only thing in its own language: the selection
+    // prefix, the FOCUS block and the inherited summaries are English. The
+    // mirror rule far above lost against them (gemma4:12b answered a German
+    // question in a branch of an all-German chat in English).
+    const branch = await request(app).post('/api/chats').send({
+      title: 'Klasse-K-Funktion',
+      parent_id: chatId,
+      parent_word: 'Klasse-K-Funktion',
+    });
+    await new Promise(r => setTimeout(r, 25));
+
+    mockCreate.mockResolvedValueOnce(makeStream(['Antwort']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Klasse K' } }] });
+
+    await request(app)
+      .post(`/api/chats/${branch.body.id}/messages`)
+      .send({ content: 'Kannst du das erklären, bitte? Intuitionen dann die Bedeutung?' })
+      .buffer(true);
+
+    const answerCall = mockCreate.mock.calls.find(c =>
+      c[0].messages.some(m => typeof m.content === 'string' && m.content.includes('Kannst du das erklären'))
+    );
+    expect(answerCall).toBeDefined();
+    const asked = answerCall[0].messages.filter(m => m.role === 'user').pop().content;
+    expect(asked).toMatch(/^\[Antworte AUSSCHLIESSLICH auf Deutsch/);
+    expect(asked).toContain('[Selected passage from the source');
+    expect(asked).toContain('Answer ENTIRELY in German, the language of this question');
+    // Scaffolding only — the stored message keeps the raw question.
+    const stored = db
+      .prepare("SELECT content FROM messages WHERE chat_id = ? AND role = 'user'")
+      .get(branch.body.id);
+    expect(stored.content).toBe('Kannst du das erklären, bitte? Intuitionen dann die Bedeutung?');
+  });
+
   it('parses the branch reply instead of storing it verbatim (2026-08-02)', async () => {
     // The branch instruction asks for TITLE/QUOTE lines. Taking the reply
     // as-is put the raw object into the tree: `{ "title": "θ₂ Update`.
@@ -859,7 +894,7 @@ describe('prompt prefix stability between warm-up and real message', () => {
     // The user turn carries the question plus the web-search reminder a
     // source chat appends (2026-11-02) — scaffolding after the cached prefix.
     expect(realCall.messages.at(-1).role).toBe('user');
-    expect(realCall.messages.at(-1).content).toMatch(/^Second question\n\n\[If this question is about the present/);
+    expect(realCall.messages.at(-1).content).toMatch(/^Second question\n\n\[Before answering, decide: does the attached source itself contain the answer/);
     expect(warmupCall.messages[0].content).toContain('FULL PAPER TEXT');
   });
 });
@@ -1438,7 +1473,7 @@ describe('POST /api/chats/:chatId/messages – retrieval mode for long papers', 
     expect(excerpts.content).toContain('EXCERPTS');
     expect(excerpts.content).toContain(FACT_PARA);
     expect(call.messages.at(-1).role).toBe('user');
-    expect(call.messages.at(-1).content).toMatch(/^Explain rotary positional encodings\n\n\[If this question is about the present/);
+    expect(call.messages.at(-1).content).toMatch(/^Explain rotary positional encodings\n\n\[Before answering, decide: does the attached source itself contain the answer/);
     // Chunks live persistently in source_chunks (embedded once).
     const n = db.prepare("SELECT COUNT(*) AS n FROM source_chunks WHERE source_id = 'paper-long'").get().n;
     expect(n).toBeGreaterThan(5);
@@ -1634,6 +1669,8 @@ describe('POST /api/chats/:chatId/messages – custom instructions', () => {
     expect(system.content).toContain('Correct my German after every answer.');
     // Precedence framing: user instructions beat the built-in style rules.
     expect(system.content).toMatch(/take precedence over the style rules above/i);
+    // Frame rule (bug 2026-11-20): the model must not echo the task sentence.
+    expect(system.content).toMatch(/never quote, repeat or paraphrase the instructions/i);
   });
 
   it('omits them when the toggle is off — the text stays saved but inert', async () => {
@@ -1725,6 +1762,46 @@ describe('POST /api/chats/:chatId/messages – custom instructions', () => {
     // Still present up front too — the shared prefix must not change, or
     // Ollama's KV cache and the warm-up contract break.
     expect(messages[0].content).toContain('Correct my German after every answer.');
+  });
+
+  // User report 2026-12-04: after a web search the answer put the "Deutsche
+  // Korrektur" block at the END and rewrote its own answer instead of the
+  // question. The search round had appended the tool call and its results
+  // behind the reminder, so the sandwich was undone exactly when the prompt
+  // grew the most.
+  it('repeats the instructions behind the search results, with the question', async () => {
+    setSetting(db, 'custom_instructions', 'Correct my German after every answer.');
+    const chat = await request(app).post('/api/chats').send({ title: 'Suche' });
+    const toolRound = {
+      [Symbol.asyncIterator]: async function* () {
+        yield {
+          choices: [{
+            delta: { tool_calls: [{ index: 0, id: 'tc1', type: 'function', function: { name: 'web_search', arguments: '{"query":"policy shielding"}' } }] },
+            finish_reason: 'tool_calls',
+          }],
+        };
+      },
+    };
+    mockCreate
+      .mockResolvedValueOnce(toolRound)
+      .mockResolvedValueOnce(makeStream(['Antwort.']))
+      .mockResolvedValue({ choices: [{ message: { content: 'Titel' } }] });
+
+    await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Was ist Policy Shielding?' })
+      .buffer(true);
+
+    const second = mockCreate.mock.calls[1][0].messages;
+    const last = second.at(-1);
+    // Behind the tool result, as a labelled user turn (llm.js: one system message).
+    expect(second.at(-2).role).toBe('tool');
+    expect(last.role).toBe('user');
+    expect(last.content).toContain('REMINDER');
+    expect(last.content).toContain('Correct my German after every answer.');
+    expect(last.content).toContain('Was ist Policy Shielding?');
+    // The copy next to the question is still there — the round was appended, not rebuilt.
+    expect(second.filter((m) => String(m.content).includes('REMINDER'))).toHaveLength(2);
   });
 
   it('adds no reminder when the toggle is off', async () => {
@@ -2696,6 +2773,91 @@ describe('failover rebuilds the prompt for the candidate model', () => {
   });
 });
 
+// ─── Ask differently (design/mockup-ask-again.html, 2026-11-20) ─────────────
+// The last question gets new wording and a fresh answer; the old pair's
+// highlights go with the old answer.
+
+describe('POST /api/chats/:chatId/messages/reask', () => {
+  const realFetch = global.fetch;
+  beforeEach(() => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+  });
+  afterEach(() => { global.fetch = realFetch; });
+
+  async function seedAnsweredChat() {
+    const chat = await request(app).post('/api/chats').send({ title: 'Reask Test' });
+    const insert = db.prepare(
+      'INSERT INTO messages (id, chat_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)'
+    );
+    insert.run('h1', chat.body.id, 'user', 'Earlier question', '2026-11-20T00:00:00.000Z');
+    insert.run('h2', chat.body.id, 'assistant', 'Earlier answer', '2026-11-20T00:00:01.000Z');
+    insert.run('q1', chat.body.id, 'user', 'Vague question', '2026-11-20T00:00:02.000Z');
+    insert.run('a1', chat.body.id, 'assistant', 'Vague answer', '2026-11-20T00:00:03.000Z');
+    const hl = db.prepare(
+      'INSERT INTO message_highlights (id, message_id, start_offset, end_offset, text, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    hl.run('hl-old', 'a1', 0, 5, 'Vague', 'yellow', '2026-11-20T00:00:04.000Z', '2026-11-20T00:00:04.000Z');
+    hl.run('hl-q', 'q1', 0, 5, 'Vague', 'green', '2026-11-20T00:00:04.000Z', '2026-11-20T00:00:04.000Z');
+    hl.run('hl-keep', 'h2', 0, 7, 'Earlier', 'blue', '2026-11-20T00:00:04.000Z', '2026-11-20T00:00:04.000Z');
+    db.prepare(
+      'INSERT INTO notes (id, chat_id, highlight_kind, highlight_id, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run('n-old', chat.body.id, 'chat', 'hl-old', 'note on the old answer', '2026-11-20T00:00:05.000Z', '2026-11-20T00:00:05.000Z');
+    return chat.body.id;
+  }
+
+  it('rewrites the last question, drops the old answer and its highlights, and answers again', async () => {
+    const chatId = await seedAnsweredChat();
+    mockCreate.mockResolvedValueOnce(makeStream(['Sharper answer']));
+
+    const res = await request(app).post(`/api/chats/${chatId}/messages/reask`)
+      .send({ messageId: 'q1', content: 'Sharper question' }).buffer(true);
+    expect(res.status).toBe(200);
+    const events = parseSSE(res.text);
+
+    // Same id, new wording — the question keeps its place.
+    const started = events.find(e => e.started).userMessage;
+    expect(started.id).toBe('q1');
+    expect(started.content).toBe('Sharper question');
+    expect(events.find(e => e.done).assistantMessage.content).toBe('Sharper answer');
+
+    const rows = db.prepare(
+      'SELECT id, role, content FROM messages WHERE chat_id = ? ORDER BY created_at ASC, id ASC'
+    ).all(chatId);
+    expect(rows.map(r => r.content)).toEqual(['Earlier question', 'Earlier answer', 'Sharper question', 'Sharper answer']);
+    expect(rows.some(r => r.id === 'a1')).toBe(false);
+
+    // The old pair's highlights and their notes are gone; earlier ones stay.
+    const hlIds = db.prepare('SELECT id FROM message_highlights').all().map(r => r.id);
+    expect(hlIds).toEqual(['hl-keep']);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM notes').get().n).toBe(0);
+
+    // The model sees the NEW wording as the last user turn, never the old answer.
+    const callMessages = mockCreate.mock.calls[0][0].messages;
+    expect(callMessages.at(-1)).toMatchObject({ role: 'user', content: 'Sharper question' });
+    expect(callMessages.some(m => String(m.content).includes('Vague'))).toBe(false);
+  });
+
+  it('refuses an earlier question (409) — only the last one can be asked again', async () => {
+    const chatId = await seedAnsweredChat();
+    const res = await request(app).post(`/api/chats/${chatId}/messages/reask`)
+      .send({ messageId: 'h1', content: 'Other wording' });
+    expect(res.status).toBe(409);
+    expect(db.prepare('SELECT content FROM messages WHERE id = ?').get('h1').content).toBe('Earlier question');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_id = ?').get(chatId).n).toBe(4);
+  });
+
+  it('refuses empty wording (400) and an unknown question (404)', async () => {
+    const chatId = await seedAnsweredChat();
+    const empty = await request(app).post(`/api/chats/${chatId}/messages/reask`)
+      .send({ messageId: 'q1', content: '   ' });
+    expect(empty.status).toBe(400);
+    const unknown = await request(app).post(`/api/chats/${chatId}/messages/reask`)
+      .send({ messageId: 'nope', content: 'Hello' });
+    expect(unknown.status).toBe(404);
+    expect(db.prepare('SELECT content FROM messages WHERE id = ?').get('q1').content).toBe('Vague question');
+  });
+});
+
 // ─── Anchored regenerate (user report 2026-07-25) ───────────────────────────
 // With the send queue, several questions can fail in a row. "Try again" must
 // answer ITS question — with the history up to that question — and the new
@@ -3636,5 +3798,236 @@ describe('a search wish under an answer', () => {
     ).get(chat.body.id);
     expect(row.search_wish_error).toBeNull();
     expect(row.search_wish_query).toBeNull();
+  });
+});
+
+// ─── Question correction (ADR-0019, design/mockup-german-correction.html) ────
+// With the switch on, a fresh question is rewritten in the App language
+// BEFORE the answer (§02 A): the corrected wording becomes `content` (what
+// the model sees, what the bubble shows), the learning part lands in
+// `messages.correction` and travels with the started event.
+
+describe('question correction (ADR-0019)', () => {
+  const realFetch = global.fetch;
+  beforeEach(() => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    require('../llm').setSetting(db, 'question_correction_enabled', 'true');
+  });
+  afterEach(() => { global.fetch = realFetch; });
+
+  const correctionReply = (obj) => ({
+    choices: [{ message: { content: JSON.stringify(obj) } }],
+    usage: { prompt_tokens: 50, completion_tokens: 30 },
+  });
+
+  it('corrects the question first, stores the card, and the model answers the corrected wording', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Lernen' });
+    mockCreate.mockResolvedValueOnce(correctionReply({
+      corrected: 'Was heißt Teilmenge in eigenen Worten?',
+      note: '„Menge“ ist hier das richtige Wort.',
+      words: [{ word: 'die Teilmenge', plural: 'die Teilmengen', meaning: 'subset' }],
+    }));
+    mockCreate.mockResolvedValueOnce(makeStream(['Eine Teilmenge ist …']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Was heisst Teilmenge in eigene Worte?', language: 'de' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+
+    // The ring comes before the persisted question.
+    const correctingIdx = events.findIndex(e => e.correcting);
+    const startedIdx = events.findIndex(e => e.started);
+    expect(correctingIdx).toBeGreaterThanOrEqual(0);
+    expect(correctingIdx).toBeLessThan(startedIdx);
+
+    const started = events[startedIdx].userMessage;
+    expect(started.content).toBe('Was heißt Teilmenge in eigenen Worten?');
+    expect(started.correction).toEqual({
+      original: 'Was heisst Teilmenge in eigene Worte?',
+      note: '„Menge“ ist hier das richtige Wort.',
+      words: [{ word: 'die Teilmenge', plural: 'die Teilmengen', meaning: 'subset' }],
+    });
+    // The done event carries the same question.
+    expect(events.find(e => e.done).userMessage.correction.note).toBe('„Menge“ ist hier das richtige Wort.');
+
+    // First call = the coach prompt with the typed text; second = the answer,
+    // asked with the CORRECTED wording.
+    const coachCall = mockCreate.mock.calls[0][0];
+    expect(coachCall.messages[0].content).toMatch(/German language coach/);
+    expect(coachCall.messages[1].content).toBe('Was heisst Teilmenge in eigene Worte?');
+    expect(coachCall.stream).toBeUndefined();
+    const answerCall = mockCreate.mock.calls[1][0];
+    const askedTurn = answerCall.messages.filter(m => m.role === 'user').pop();
+    expect(askedTurn.content).toBe('Was heißt Teilmenge in eigenen Worten?');
+
+    // Persisted: corrected content + the card as JSON.
+    const row = db.prepare('SELECT content, correction FROM messages WHERE id = ?').get(started.id);
+    expect(row.content).toBe('Was heißt Teilmenge in eigenen Worten?');
+    expect(JSON.parse(row.correction).original).toBe('Was heisst Teilmenge in eigene Worte?');
+
+    // GET returns the card as an object, not a string.
+    const get = await request(app).get(`/api/chats/${chat.body.id}`);
+    const q = get.body.messages.find(m => m.id === started.id);
+    expect(q.correction.words[0].word).toBe('die Teilmenge');
+
+    // The meter shows the extra call under its own kind.
+    const usage = db.prepare("SELECT kind, outcome FROM usage_log WHERE kind = 'correction'").all();
+    expect(usage).toEqual([{ kind: 'correction', outcome: 'ok' }]);
+  });
+
+  it('makes no extra call while the switch is off', async () => {
+    require('../llm').setSetting(db, 'question_correction_enabled', 'false');
+    const chat = await request(app).post('/api/chats').send({ title: 'Aus' });
+    mockCreate.mockResolvedValueOnce(makeStream(['Antwort']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Was heisst das?', language: 'de' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+
+    expect(events.find(e => e.correcting)).toBeUndefined();
+    const started = events.find(e => e.started).userMessage;
+    expect(started.content).toBe('Was heisst das?');
+    expect(started.correction).toBeNull();
+    expect(mockCreate.mock.calls[0][0].stream).toBe(true);
+  });
+
+  it('sends the question as typed when the App language is missing', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Ohne Sprache' });
+    mockCreate.mockResolvedValueOnce(makeStream(['Antwort']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Was heisst das?' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+    expect(events.find(e => e.correcting)).toBeUndefined();
+    expect(events.find(e => e.started).userMessage.content).toBe('Was heisst das?');
+  });
+
+  it('sends the question as typed when the correction call dies — no card, no error', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Kaputt' });
+    mockCreate.mockRejectedValueOnce(new Error('Connection error'));
+    mockCreate.mockResolvedValueOnce(makeStream(['Antwort']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Was heisst das?', language: 'de' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+
+    expect(events.find(e => e.error)).toBeUndefined();
+    const started = events.find(e => e.started).userMessage;
+    expect(started.content).toBe('Was heisst das?');
+    expect(started.correction).toBeNull();
+    expect(events.find(e => e.done).assistantMessage.content).toBe('Antwort');
+    const row = db.prepare('SELECT correction FROM messages WHERE id = ?').get(started.id);
+    expect(row.correction).toBeNull();
+  });
+
+  it('leaves no trace when the question was already fine', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Schon gut' });
+    mockCreate.mockResolvedValueOnce(correctionReply({ corrected: 'Was ist eine Menge?', note: '', words: [] }));
+    mockCreate.mockResolvedValueOnce(makeStream(['Antwort']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Was ist eine Menge?', language: 'de' })
+      .buffer(true);
+    const started = parseSSE(res.text).find(e => e.started).userMessage;
+    expect(started.content).toBe('Was ist eine Menge?');
+    expect(started.correction).toBeNull();
+  });
+
+  it('keeps an "Ask in chat" quote verbatim and corrects only the question under it', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Zitat' });
+    mockCreate.mockResolvedValueOnce(correctionReply({ corrected: 'Was bedeutet das hier?', note: '', words: [] }));
+    mockCreate.mockResolvedValueOnce(makeStream(['Antwort']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: '> the set of all values\n\nWas bedeutet das hier', language: 'de' })
+      .buffer(true);
+    const started = parseSSE(res.text).find(e => e.started).userMessage;
+
+    // Only the question went to the coach …
+    expect(mockCreate.mock.calls[0][0].messages[1].content).toBe('Was bedeutet das hier');
+    // … and the quote is still in front of the corrected wording.
+    expect(started.content).toBe('> the set of all values\n\nWas bedeutet das hier?');
+    expect(started.correction.original).toBe('> the set of all values\n\nWas bedeutet das hier');
+  });
+
+  it('never touches the auto-sent Video overview request', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Overview' });
+    mockCreate.mockResolvedValueOnce(makeStream(['Kapitel 1']));
+    mockCreate.mockResolvedValueOnce({ choices: [{ message: { content: 'Titel' } }] });
+
+    const res = await request(app)
+      .post(`/api/chats/${chat.body.id}/messages`)
+      .send({ content: 'Gliedere das Video', language: 'de', overview: 'true' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+    expect(events.find(e => e.correcting)).toBeUndefined();
+    expect(mockCreate.mock.calls[0][0].stream).toBe(true);
+  });
+
+  it('corrects a reworded question afresh and drops the old card', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Reask' });
+    const insert = db.prepare(
+      'INSERT INTO messages (id, chat_id, role, content, created_at, correction) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    insert.run('q1', chat.body.id, 'user', 'Alte Frage', '2026-12-04T00:00:00.000Z',
+      JSON.stringify({ original: 'Alte Frage!', note: 'alt', words: [] }));
+    insert.run('a1', chat.body.id, 'assistant', 'Alte Antwort', '2026-12-04T00:00:01.000Z', null);
+
+    mockCreate.mockResolvedValueOnce(correctionReply({
+      corrected: 'Neue Frage, besser formuliert.', note: 'neu', words: [],
+    }));
+    mockCreate.mockResolvedValueOnce(makeStream(['Neue Antwort']));
+
+    const res = await request(app).post(`/api/chats/${chat.body.id}/messages/reask`)
+      .send({ messageId: 'q1', content: 'Neue Frage besser formuliert', language: 'de' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+    expect(events.find(e => e.correcting)).toBeDefined();
+    const started = events.find(e => e.started).userMessage;
+    expect(started.id).toBe('q1');
+    expect(started.content).toBe('Neue Frage, besser formuliert.');
+    expect(started.correction).toEqual({ original: 'Neue Frage besser formuliert', note: 'neu', words: [] });
+
+    const row = db.prepare('SELECT content, correction FROM messages WHERE id = ?').get('q1');
+    expect(row.content).toBe('Neue Frage, besser formuliert.');
+    expect(JSON.parse(row.correction).note).toBe('neu');
+  });
+
+  it('a retry of a corrected question keeps its card without a second correction', async () => {
+    const chat = await request(app).post('/api/chats').send({ title: 'Retry' });
+    const insert = db.prepare(
+      'INSERT INTO messages (id, chat_id, role, content, created_at, correction) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    insert.run('q1', chat.body.id, 'user', 'Korrigierte Frage?', '2026-12-04T00:00:00.000Z',
+      JSON.stringify({ original: 'Korigierte Frage', note: null, words: [{ word: 'die Frage', plural: 'die Fragen', meaning: 'question' }] }));
+    insert.run('a1', chat.body.id, 'assistant', '*Failed*', '2026-12-04T00:00:01.000Z', null);
+
+    mockCreate.mockResolvedValueOnce(makeStream(['Jetzt klappt es']));
+
+    const res = await request(app).post(`/api/chats/${chat.body.id}/messages/regenerate`)
+      .send({ messageId: 'a1' })
+      .buffer(true);
+    const events = parseSSE(res.text);
+    expect(events.find(e => e.correcting)).toBeUndefined();
+    const started = events.find(e => e.started).userMessage;
+    expect(started.content).toBe('Korrigierte Frage?');
+    expect(started.correction.words[0].word).toBe('die Frage');
+    // Exactly one call: the answer. No coach call.
+    expect(mockCreate.mock.calls[0][0].stream).toBe(true);
   });
 });

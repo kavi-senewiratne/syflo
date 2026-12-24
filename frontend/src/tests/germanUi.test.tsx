@@ -12,7 +12,7 @@ import { render, screen } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { api } from '../api';
 import { HighlightsDrawer } from '../components/HighlightsDrawer';
-import { HighlightActionsMenu } from '../components/PdfView/HighlightActionsMenu';
+import { FloatingPopup } from '../components/FloatingPopup';
 import { _resetTreeHighlightsCacheForTests } from '../hooks/useTreeHighlights';
 import { _resetLabelsCacheForTests } from '../hooks/useLabels';
 import type { TreeHighlight } from '../types';
@@ -51,22 +51,23 @@ afterEach(() => {
 });
 
 describe('App language Deutsch (syflo.appLanguage=de)', () => {
-  it('HighlightActionsMenu rendert die deutschen Texte (Bug-Report 2026-07-25)', () => {
+  it('FloatingPopup einer Markierung rendert die deutschen Texte (Bug-Report 2026-07-25; Popup statt Menü seit 2026-11-20)', () => {
     render(
-      <HighlightActionsMenu
-        highlight={{ color: 'yellow', chatId: 'c9' }}
-        x={10}
-        y={10}
+      <FloatingPopup
+        popup={{ word: 'CB-MCTS', context: 'CB-MCTS plans', x: 10, y: 10 }}
+        explanation="Eine Erklärung."
+        loading={false}
         onClose={vi.fn()}
-        onChangeColor={vi.fn()}
+        onOpenChildChat={vi.fn()}
+        onPickColor={vi.fn()}
         onDelete={vi.fn()}
-        onOpenChat={vi.fn()}
+        onOpenLinkedChat={vi.fn()}
       />,
     );
 
-    expect(screen.getByText('Farbe ändern')).toBeInTheDocument();
+    expect(screen.getByText('Highlight-Farbe')).toBeInTheDocument();
     expect(screen.getByText('Verknüpften Chat öffnen')).toBeInTheDocument();
-    expect(screen.getByText('Highlight löschen')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Highlight löschen' })).toBeInTheDocument();
   });
 
   it('HighlightsDrawer formatiert Datumsangaben deutsch (de-DE)', async () => {

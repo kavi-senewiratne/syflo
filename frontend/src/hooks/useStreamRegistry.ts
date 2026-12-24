@@ -77,6 +77,10 @@ export interface ActiveStream {
   // paths put the marker back under THIS id — a temp id would send the next
   // retry with a messageId the backend has never seen.
   regenerateOfId: string | null;
+  // "Ask differently" (ADR-0017): the persisted question being reworded. It
+  // keeps its id, so the `correcting`/`started` events address THIS bubble,
+  // not a temp one (ADR-0019 correction ring on a reworded question).
+  reaskQuestionId?: string | null;
   abort: AbortController;
 }
 

@@ -1,15 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
-  <!-- Default favicon (pre-JS first paint) — identical to the Professional
-       theme icon, since "professional" is the default theme. applyTheme()
-       swaps this link to /favicon-<theme>.svg on startup.
-       Keep this file byte-identical to favicon-professional.svg.
-       Design source: design/app-icon-professional.svg (M1 + R2, 2026-08-23) -->
-  <rect x="1.5" y="1.5" width="45" height="45" rx="10" fill="#2563EB" stroke="#1E40AF" stroke-width="3"/>
-  <g transform="translate(7.38, 8.95) scale(0.6271)">
-    <path d="M11 24 H 22 C 28 24, 29 15, 36 13" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" fill="none"/>
-    <path d="M22 24 C 28 24, 29 33, 36 35" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" fill="none"/>
-    <circle cx="8" cy="24" r="4" fill="#FFFFFF"/>
-    <circle cx="41.77" cy="11.35" r="5.5" fill="none" stroke="#FFFFFF" stroke-width="4"/>
-    <circle cx="41.77" cy="36.65" r="5.5" fill="none" stroke="#FFFFFF" stroke-width="4"/>
+  <!-- Default favicon (pre-JS first paint) — identical to the Mushroom Kingdom
+       theme icon, since "mushroom-kingdom" is the default theme (2026-08-22).
+       applyTheme() swaps this link to /favicon-<theme>.svg on startup.
+       Keep this file in sync with favicon-mushroom-kingdom.svg (2026-11-19). -->
+  <defs>
+    <linearGradient id="mk-cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E4574C"/>
+      <stop offset="55%" stop-color="#D8433B"/>
+      <stop offset="100%" stop-color="#C0362F"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="45" height="45" rx="9" fill="url(#mk-cap)" stroke="#26264F" stroke-width="3"/>
+  <!-- 3D-Kanten: Lichtkante oben, Schattenkante unten -->
+  <rect x="5" y="3.8" width="38" height="2.6" rx="1.3" fill="#FFF9EE" opacity="0.28"/>
+  <rect x="5" y="41.4" width="38" height="3" rx="1.5" fill="#26264F" opacity="0.30"/>
+  <!-- Kappen-Punkte, eingerückt -->
+  <circle cx="10" cy="10" r="2.5" fill="#FFF9EE"/>
+  <circle cx="38" cy="10" r="2.5" fill="#FFF9EE"/>
+  <circle cx="10" cy="38" r="2.5" fill="#FFF9EE"/>
+  <circle cx="38" cy="38" r="2.5" fill="#FFF9EE"/>
+  <!-- Status-quo-Pixel-Marke -->
+  <g transform="translate(10, 10) scale(0.583)" shape-rendering="crispEdges">
+    <g fill="#FFF9EE">
+      <rect x="4"  y="20" width="16" height="8"/>
+      <rect x="16" y="12" width="10" height="8"/>
+      <rect x="16" y="28" width="10" height="8"/>
+      <rect x="26" y="30" width="14" height="14"/>
+    </g>
+    <rect x="26" y="4" width="14" height="14" fill="#EFB43A"/>
   </g>
 </svg>

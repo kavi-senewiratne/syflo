@@ -10,7 +10,16 @@
  * chunk so the UI can update in real time — exactly like ChatGPT's typing effect.
  */
 
-import type { BranchOrigin, Category, Chat, ChatAncestor, ChatDetail, CreateHighlightPayload, CreateMessageHighlightPayload, FailoverInfo, FailReason, FeedbackKind, Highlight, HighlightColor, HtmlAnchor, HtmlEmbed, HtmlHighlight, HtmlSource, HighlightLabelOverrides, LocalAttachment, Message, MessageHighlight, OllamaModelInfo, Paper, PullProgress, PullResult, Recommendation, PaperCitations, PaperReference, PaperSearchResponse, QuotaReason, Registry, Settings, SettingsUpdate, ToolEvent, TranscriptHighlight, TreeHighlight, UsageSummary, Video, VideoSearchResult, WarmupResult } from '../types';
+import type {
+  CoachKind,
+  CoachMessage,
+  CoachState,
+  LinkProposal,
+  LinkState,
+  MapLink,
+  ReviewQuestion,
+  ReviewResult,
+  ReviewVerdict, BranchOrigin, Category, Chat, ChatAncestor, ChatDetail, CreateHighlightPayload, CreateMessageHighlightPayload, FailoverInfo, FailReason, FeedbackKind, Highlight, HighlightColor, HtmlAnchor, HtmlEmbed, HtmlHighlight, HtmlSource, HighlightLabelOverrides, LocalAttachment, Message, MessageHighlight, OllamaModelInfo, Paper, PullProgress, PullResult, Recommendation, PaperCitations, PaperReference, PaperSearchResponse, QuotaReason, Registry, Settings, SettingsUpdate, ToolEvent, TranscriptHighlight, TreeHighlight, UsageSummary, Video, VideoSearchResult, WarmupResult, Note, NoteHighlightKind, NoteOverviewItem, Bookmark, BookmarkAnchor, BookmarkKind, BookmarkOverview } from '../types';
 import { FAIL_REASONS } from '../types';
 import { getAppLanguage } from '../appLanguage';
 
@@ -98,6 +107,9 @@ interface StreamCallbacks {
   // Der Job ist an der Reihe; die User-Nachricht ist jetzt persistiert —
   // die UI ersetzt damit ihre optimistische Frage (echter Zeitstempel).
   onStarted?: (userMessage: Message) => void;
+  // The question is being corrected before it is asked (ADR-0019): the UI
+  // shows the ring under the optimistic bubble until `started` arrives.
+  onCorrecting?: () => void;
   // Cloud provider 429 (ADR-0008): the backend waits out Retry-After and
   // visibly retries — the UI shows the countdown.
   onRateLimit?: (info: { retryInSeconds: number; attempt: number; scope?: 'requests' | 'tokens'; model?: string }) => void;
@@ -154,6 +166,9 @@ async function readMessageStream(
               : undefined,
         });
       }
+
+      // The question correction runs (ADR-0019) — before `started`.
+      if (data.correcting && cb.onCorrecting) cb.onCorrecting();
 
       // Der Job läuft jetzt; die User-Nachricht ist persistiert.
       if (data.started && cb.onStarted) cb.onStarted(data.userMessage);
@@ -428,9 +443,12 @@ export const api = {
     // Modell nachschlagen wollte. Das Backend hängt daraus eine Anweisung an
     // die neu gesendete Frage ("call the web_search tool"), sonst kopiert das
     // Modell seine eigene Absage aus der Historie statt zu suchen.
-    opts?: { think?: boolean; overview?: boolean; quoteHighlightId?: string | null; searchNudge?: string | null; onThinking?: () => void; onReasoning?: (delta: string) => void; onQueued?: (ahead: number, info?: { model?: string; current?: { chatId: string; question: string } }) => void; onStarted?: (userMessage: Message) => void; onRateLimit?: (info: { retryInSeconds: number; attempt: number }) => void; onOverloaded?: (info: { retryInSeconds: number; attempt: number; maxAttempts: number; provider?: string }) => void; onFailover?: (info: FailoverInfo) => void; signal?: AbortSignal },
+    opts?: { think?: boolean; overview?: boolean; quoteHighlightId?: string | null; searchNudge?: string | null; onThinking?: () => void; onReasoning?: (delta: string) => void; onQueued?: (ahead: number, info?: { model?: string; current?: { chatId: string; question: string } }) => void; onStarted?: (userMessage: Message) => void; onCorrecting?: () => void; onRateLimit?: (info: { retryInSeconds: number; attempt: number }) => void; onOverloaded?: (info: { retryInSeconds: number; attempt: number; maxAttempts: number; provider?: string }) => void; onFailover?: (info: FailoverInfo) => void; signal?: AbortSignal },
   ): Promise<{ userMessage: Message; assistantMessage: Message }> {
     let res: Response;
+    // The App language travels with every question (ADR-0019): the question
+    // correction follows it, and the backend has no other way to know it.
+    const language = getAppLanguage();
     if (attachments.length > 0) {
       const fd = new FormData();
       fd.append('content', content);
@@ -438,6 +456,7 @@ export const api = {
       if (opts?.think !== undefined) fd.append('think', String(opts.think));
       if (opts?.overview) fd.append('overview', 'true');
       if (opts?.quoteHighlightId) fd.append('quoteHighlightId', opts.quoteHighlightId);
+      fd.append('language', language);
       attachments.forEach(a => fd.append('files', a.file, a.file.name));
       res = await fetch(`${BASE}/chats/${chatId}/messages`, {
         method: 'POST',
@@ -448,7 +467,7 @@ export const api = {
       res = await fetch(`${BASE}/chats/${chatId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content, think: opts?.think, overview: opts?.overview ?? false, quoteHighlightId: opts?.quoteHighlightId ?? null, searchNudge: opts?.searchNudge ?? null }),
+        body: JSON.stringify({ content, think: opts?.think, overview: opts?.overview ?? false, quoteHighlightId: opts?.quoteHighlightId ?? null, searchNudge: opts?.searchNudge ?? null, language }),
         signal: opts?.signal,
       });
     }
@@ -463,6 +482,7 @@ export const api = {
       onReasoning: opts?.onReasoning,
       onQueued: opts?.onQueued,
       onStarted: opts?.onStarted,
+      onCorrecting: opts?.onCorrecting,
       onRateLimit: opts?.onRateLimit,
       onOverloaded: opts?.onOverloaded,
       onFailover: opts?.onFailover,
@@ -506,6 +526,44 @@ export const api = {
       onReasoning: opts?.onReasoning,
       onQueued: opts?.onQueued,
       onStarted: opts?.onStarted,
+      onRateLimit: opts?.onRateLimit,
+      onOverloaded: opts?.onOverloaded,
+      onFailover: opts?.onFailover,
+    });
+  },
+
+  // "Ask differently" (design/mockup-ask-again.html, 2026-11-20): the LAST
+  // question of the chat gets new wording and is answered again. The backend
+  // deletes the old answer (and the old pair's highlights), keeps the
+  // question's id and position, and streams the new answer — same SSE
+  // protocol as regenerate, including the queue.
+  async reaskMessage(
+    chatId: string,
+    messageId: string,
+    content: string,
+    onDelta: (delta: string) => void,
+    onToolEvent?: (evt: ToolEvent) => void,
+    opts?: { think?: boolean; onThinking?: () => void; onReasoning?: (delta: string) => void; onQueued?: (ahead: number, info?: { model?: string; current?: { chatId: string; question: string } }) => void; onStarted?: (userMessage: Message) => void; onCorrecting?: () => void; onRateLimit?: (info: { retryInSeconds: number; attempt: number }) => void; onOverloaded?: (info: { retryInSeconds: number; attempt: number; maxAttempts: number; provider?: string }) => void; onFailover?: (info: FailoverInfo) => void; signal?: AbortSignal },
+  ): Promise<{ userMessage: Message; assistantMessage: Message }> {
+    const res = await fetch(`${BASE}/chats/${chatId}/messages/reask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // A reworded question is corrected afresh (ADR-0019) — in the App language.
+      body: JSON.stringify({ messageId, content, think: opts?.think, language: getAppLanguage() }),
+      signal: opts?.signal,
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || 'Failed to ask the question again');
+    }
+    return readMessageStream(res, {
+      onDelta,
+      onToolEvent,
+      onThinking: opts?.onThinking,
+      onReasoning: opts?.onReasoning,
+      onQueued: opts?.onQueued,
+      onStarted: opts?.onStarted,
+      onCorrecting: opts?.onCorrecting,
       onRateLimit: opts?.onRateLimit,
       onOverloaded: opts?.onOverloaded,
       onFailover: opts?.onFailover,
@@ -957,6 +1015,86 @@ export const api = {
     return res.json();
   },
 
+  // Notes (design/mockup-notes.html, 2026-11-20). A highlight note is keyed
+  // by the mark it hangs on; an empty text deletes it (the backend answers
+  // 204 and this returns null).
+  async saveHighlightNote(
+    kind: NoteHighlightKind,
+    highlightId: string,
+    chatId: string,
+    text: string,
+  ): Promise<Note | null> {
+    const res = await fetch(`${BASE}/notes/highlight/${kind}/${highlightId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId, text }),
+    });
+    if (res.status === 204) return null;
+    if (!res.ok) throw new Error('Failed to save note');
+    return res.json();
+  },
+
+  // The remembered definition of a highlighted passage (ADR-0017): null
+  // until the popup has stored one; it goes when the highlight goes.
+  async getHighlightDefinition(kind: NoteHighlightKind, highlightId: string): Promise<string | null> {
+    const res = await fetch(`${BASE}/definitions/highlight/${kind}/${highlightId}`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error('Failed to load definition');
+    const body = (await res.json()) as { text: string };
+    return body.text;
+  },
+
+  async saveHighlightDefinition(kind: NoteHighlightKind, highlightId: string, text: string): Promise<void> {
+    const res = await fetch(`${BASE}/definitions/highlight/${kind}/${highlightId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) throw new Error('Failed to save definition');
+  },
+
+  // `/note` — a free note on the chat, placed after anchorMessageId.
+  async createChatNote(chatId: string, text: string, anchorMessageId: string | null): Promise<Note> {
+    const res = await fetch(`${BASE}/chats/${chatId}/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, anchorMessageId }),
+    });
+    if (!res.ok) throw new Error('Failed to create note');
+    return res.json();
+  },
+
+  // Edit a note's text; empty deletes (null back).
+  async updateNote(id: string, text: string): Promise<Note | null> {
+    const res = await fetch(`${BASE}/notes/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (res.status === 204) return null;
+    if (!res.ok) throw new Error('Failed to update note');
+    return res.json();
+  },
+
+  async deleteNote(id: string): Promise<void> {
+    const res = await fetch(`${BASE}/notes/${id}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) throw new Error('Failed to delete note');
+  },
+
+  // The free notes of one chat — what the transcript draws between bubbles.
+  async listChatNotes(chatId: string): Promise<Note[]> {
+    const res = await fetch(`${BASE}/chats/${chatId}/notes`);
+    if (!res.ok) throw new Error('Failed to fetch notes');
+    return res.json();
+  },
+
+  // Every note of every tree, for the all-notes page.
+  async listAllNotes(): Promise<NoteOverviewItem[]> {
+    const res = await fetch(`${BASE}/notes`);
+    if (!res.ok) throw new Error('Failed to fetch notes');
+    return res.json();
+  },
+
   // Global per-color labels. Shared across all trees; renaming a color
   // propagates immediately to every open popup via useLabels.
   // Returns only the user's own names; a color that was never renamed comes
@@ -1296,5 +1434,140 @@ export const api = {
     if (!res.ok) throw new Error('Failed to send feedback');
     const body = await res.json().catch(() => ({ success: false }));
     if (!body.success) throw new Error('Failed to send feedback');
+  },
+
+  // ── Learning map (ADR-0020) ───────────────────────────────────────────
+
+  async getCoach(rootId: string): Promise<CoachState> {
+    const res = await fetch(`${BASE}/coach/${rootId}`);
+    if (!res.ok) throw new Error('Failed to fetch coach state');
+    return res.json();
+  },
+
+  // One chip or one free question; the answer is stored per tree and comes
+  // back parsed. The App language decides the language of the answer.
+  async askCoach(rootId: string, kind: CoachKind, question?: string): Promise<{ user: CoachMessage; assistant: CoachMessage }> {
+    const res = await fetch(`${BASE}/coach/${rootId}/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, question, language: getAppLanguage() }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || 'Failed to ask the coach');
+    }
+    return res.json();
+  },
+
+  async proposeLinks(rootId: string): Promise<LinkProposal[]> {
+    const res = await fetch(`${BASE}/coach/${rootId}/links/propose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ language: getAppLanguage() }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || 'Failed to propose links');
+    }
+    const body = await res.json();
+    return body.proposals ?? [];
+  },
+
+  async saveLink(rootId: string, link: { aChatId: string; bChatId: string; label: string; state: LinkState }): Promise<MapLink> {
+    const res = await fetch(`${BASE}/coach/${rootId}/links`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(link),
+    });
+    if (!res.ok) throw new Error('Failed to save link');
+    return res.json();
+  },
+
+  async renameLink(id: string, label: string): Promise<MapLink> {
+    const res = await fetch(`${BASE}/coach/links/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label }),
+    });
+    if (!res.ok) throw new Error('Failed to rename link');
+    return res.json();
+  },
+
+  async deleteLink(id: string): Promise<void> {
+    const res = await fetch(`${BASE}/coach/links/${id}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 204) throw new Error('Failed to delete link');
+  },
+
+  async getReviewQuestion(chatId: string): Promise<ReviewQuestion | null> {
+    const res = await fetch(`${BASE}/coach/review/${chatId}?language=${getAppLanguage()}`);
+    if (!res.ok) throw new Error('Failed to fetch review question');
+    const body = await res.json();
+    return body.question ?? null;
+  },
+
+  async answerReview(chatId: string, messageId: string, answer: string): Promise<ReviewResult> {
+    const res = await fetch(`${BASE}/coach/review/${chatId}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId, answer, language: getAppLanguage() }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || 'Failed to judge the answer');
+    }
+    return res.json();
+  },
+
+  // ── Bookmark (ADR-0022) ───────────────────────────────────────────────
+
+  async getBookmarks(): Promise<Bookmark[]> {
+    const res = await fetch(`${BASE}/bookmarks`);
+    if (!res.ok) throw new Error('Failed to fetch bookmarks');
+    return res.json();
+  },
+
+  // Set or move the tree's one bookmark; the chat may be any chat of the tree.
+  async setBookmark(chatId: string, body: { kind: BookmarkKind; anchor: BookmarkAnchor; note?: string }): Promise<Bookmark> {
+    const res = await fetch(`${BASE}/chats/${chatId}/bookmark`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'Failed to set bookmark');
+    }
+    return res.json();
+  },
+
+  async updateBookmarkNote(id: string, note: string): Promise<Bookmark> {
+    const res = await fetch(`${BASE}/bookmarks/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note }),
+    });
+    if (!res.ok) throw new Error('Failed to update bookmark');
+    return res.json();
+  },
+
+  // Checked off: the row goes, the next start opens no tree by itself.
+  async deleteBookmark(id: string): Promise<void> {
+    const res = await fetch(`${BASE}/bookmarks/${id}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 204 && res.status !== 404) throw new Error('Failed to delete bookmark');
+  },
+
+  async getBookmarkOverview(id: string): Promise<BookmarkOverview> {
+    const res = await fetch(`${BASE}/bookmarks/${id}/overview`);
+    if (!res.ok) throw new Error('Failed to fetch bookmark overview');
+    return res.json();
+  },
+
+  async scheduleReview(chatId: string, intervalDays: number, verdict: ReviewVerdict): Promise<void> {
+    const res = await fetch(`${BASE}/coach/review/${chatId}/schedule`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ intervalDays, verdict }),
+    });
+    if (!res.ok) throw new Error('Failed to schedule the review');
   },
 };

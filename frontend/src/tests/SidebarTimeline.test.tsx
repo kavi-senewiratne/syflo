@@ -199,6 +199,6 @@ describe('the header', () => {
     // The way in is still there.
     fireEvent.contextMenu(screen.getByText('SearXNG rate limits'));
     fireEvent.click(screen.getByText('Move to category'));
-    expect(screen.getByText(/New category/)).toBeInTheDocument();
+    expect(screen.getByText('New category…')).toBeInTheDocument();
   });
 });

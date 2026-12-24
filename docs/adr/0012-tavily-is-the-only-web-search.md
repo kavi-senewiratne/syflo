@@ -57,3 +57,37 @@ state under test (see Consequences).
   other provider, not as a second built-in code path. Recovering the old
   container config means reading it out of git history
   (`git show <rev>:searxng/docker-compose.yml`).
+
+## Addendum 2026-12-11: search when the source does not answer
+
+User report (branch chat on the HTML lesson "Sicherheit als Nebenbedingung",
+gemma4:12b): "Warum ist sie konvex?" got "the document contains no
+derivation" plus an answer from memory — no search. The decision of
+2026-11-20 had exempted textbook knowledge; the model read a why-question on
+the lesson's own term as textbook knowledge.
+
+Decision: the line under every question with a source is now a decision, not
+a case list — does the source contain the answer? if not, search, even if you
+know it (`backend/routes/messages.js`, send path). The system prompt's
+restatement narrows the exemption to a plain definition or a standard formula.
+
+Measured on the app's dumped prompt (new switch `SYFLO_DUMP_PROMPT=<file>` in
+`backend/tools.js`, one JSON line per request), gemma4:12b, thinking off,
+4 samples each:
+
+| question                                         | old line | case list + "a reason" | wider tool description | decision line | decision line + definition exception |
+|--------------------------------------------------|---------:|-----------------------:|-----------------------:|--------------:|-------------------------------------:|
+| Warum ist sie konvex? (not in the source)        | 0/4      | 0/4                    | 0/4                    | **4/4**       | 1/4                                  |
+| Welche vier Schritte hat die Fallstudie? (in it) | –        | –                      | –                      | **0/4**       | 0/4                                  |
+| Was ist eine Jacobi-Matrix? (bare definition)    | –        | –                      | –                      | 4/4           | 0/4                                  |
+
+Accepted price: a bare definition is searched too (one Tavily call, about one
+second). The exception sentence that would avoid it costs the wanted search
+(1/4), so it stays out of the line. Rejected: the wider tool description alone
+(no effect on this model), and a post-hoc detector for "the source does not
+contain" in the answer text (language-dependent, doubles the latency).
+
+Open edge cases (not measured): cloud models (the line is the same for every
+provider), root chats without a selection focus, English questions, and a
+source in retrieval mode (skeleton + excerpts), where "does the source contain
+the answer" is judged on the excerpts only.

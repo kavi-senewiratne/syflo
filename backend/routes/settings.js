@@ -53,6 +53,9 @@ function buildResponse(db) {
     ollama_model: s.ollama_model,
     custom_instructions: s.custom_instructions,
     custom_instructions_enabled: s.custom_instructions_enabled === 'true',
+    // Question correction (ADR-0019): one switch; the language is the App
+    // language the frontend sends with every question.
+    question_correction_enabled: s.question_correction_enabled === 'true',
   };
   // Web search (2026-08-15, sole provider since ADR-0012): Tavily is the
   // search an npm install can reach on every platform. Same rule as the LLM
@@ -265,7 +268,10 @@ module.exports = (db, options = {}) => {
   // against the OpenAI API before it is stored — so the frontend knows
   // immediately whether the key actually works.
   router.put('/', async (req, res) => {
-    const { llm_provider, ollama_model, custom_instructions, custom_instructions_enabled } = req.body;
+    const {
+      llm_provider, ollama_model, custom_instructions, custom_instructions_enabled,
+      question_correction_enabled,
+    } = req.body;
 
     if (llm_provider !== undefined && !ALLOWED_PROVIDERS.has(llm_provider)) {
       return res.status(400).json({ error: `llm_provider must be one of: ${[...ALLOWED_PROVIDERS].join(', ')}` });
@@ -281,6 +287,9 @@ module.exports = (db, options = {}) => {
     }
     if (custom_instructions_enabled !== undefined && typeof custom_instructions_enabled !== 'boolean') {
       return res.status(400).json({ error: 'custom_instructions_enabled must be a boolean' });
+    }
+    if (question_correction_enabled !== undefined && typeof question_correction_enabled !== 'boolean') {
+      return res.status(400).json({ error: 'question_correction_enabled must be a boolean' });
     }
 
     // Keys are validated BEFORE they are stored — an invalid key never
@@ -318,6 +327,9 @@ module.exports = (db, options = {}) => {
       // TEXT column — store the boolean as a 'true'/'false' string.
       setSetting(db, 'custom_instructions_enabled', custom_instructions_enabled ? 'true' : 'false');
     }
+    if (question_correction_enabled !== undefined) {
+      setSetting(db, 'question_correction_enabled', question_correction_enabled ? 'true' : 'false');
+    }
     for (const p of CLOUD_PROVIDERS) {
       const key = req.body[`${p}_api_key`];
       const model = req.body[`${p}_model`];
@@ -329,6 +341,13 @@ module.exports = (db, options = {}) => {
     // Provider/model switches affect the send queue (mockup-model-flow §07):
     // waiting local questions whose provider is now cloud start immediately.
     options.onLLMSettingsChanged?.();
+
+    // Switching TO a local model is the moment Ollama is needed (ADR-0014):
+    // start it now, not at the next app start, so the next question does not
+    // fail with "Connection error". Fire-and-forget — the response must not
+    // wait the seconds a daemon takes to come up; the daemon's own log says
+    // what happened.
+    if (llm_provider === 'ollama') options.ollamaDaemon?.ensure();
 
     res.json(buildResponse(db));
   });

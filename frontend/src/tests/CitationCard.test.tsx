@@ -9,10 +9,11 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, act } from '@testing-library/react';
+import { render, screen, act, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { CitationCard, browserUrlFor } from '../components/CitationCard';
 import type { PaperReference } from '../types';
+import { OVERFLOW_TIP_DELAY_MS } from '../overflowTip';
 
 const RESOLVED: PaperReference = {
   id: 'r1',
@@ -83,6 +84,19 @@ function setup(reference: PaperReference, props: Partial<Parameters<typeof Citat
     <CitationCard target={{ reference, x: 100, y: 100 }} {...handlers} {...props} />,
   );
   return handlers;
+}
+
+/** Hovers a row and waits out the bubble's dwell (overflowTip.ts). */
+function hover(el: HTMLElement) {
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(el);
+    act(() => {
+      vi.advanceTimersByTime(OVERFLOW_TIP_DELAY_MS);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 describe('CitationCard', () => {
@@ -303,8 +317,19 @@ describe('CitationCard', () => {
 
     expect(narrow).not.toBe('');
     expect(screen.getByTestId('citation-card').style.width).toBe(narrow);
-    // Clamped to three lines — so the full title has to stay reachable.
-    expect(screen.getByTestId('citation-title')).toHaveAttribute('title', long.title);
+    // Clamped to three lines — so the full title has to stay reachable: no
+    // native `title` (Chromium rarely shows it), the Kurzinfo bubble instead,
+    // armed on hover only while the clamp really cuts (overflowTip.ts).
+    const title = screen.getByTestId('citation-title');
+    expect(title).not.toHaveAttribute('title');
+    hover(title);
+    expect(title.getAttribute('data-tip')).toBeNull();
+    Object.defineProperty(title, 'scrollHeight', { value: 80, configurable: true });
+    Object.defineProperty(title, 'clientHeight', { value: 54, configurable: true });
+    hover(title);
+    expect(title.getAttribute('data-tip')).toBe(long.title);
+    fireEvent.mouseLeave(title);
+    expect(title.getAttribute('data-tip')).toBeNull();
   });
 
   describe('the silent full-text search', () => {

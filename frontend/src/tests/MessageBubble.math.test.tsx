@@ -44,6 +44,33 @@ describe('math rendering in chat messages', () => {
     expect(container.querySelector('.katex-display')).not.toBeNull();
   });
 
+  it('renders a one-line $$…$$ equation as a display block (gemma4 answer 2026-11-20)', () => {
+    const { container } = renderContent(
+      'Alle Filter basieren auf der Dynamik:\n$$x_{k+1} = f(x_k, u_k, d_k)$$\nDabei ist $x$ der Zustand.',
+    );
+
+    expect(container.querySelector('.katex-display')).not.toBeNull();
+    expect(container.querySelectorAll(':not(.katex-display) > .katex').length).toBe(1);
+  });
+
+  it('keeps a one-line $$…$$ inside an indented list item (user report 2026-11-30)', () => {
+    // Gemini wrote the equation and its explanation as 4-space-indented
+    // lines of a `*   ` list item. Rewriting `$$…$$` to an unindented block
+    // closed the list, and the explanation line that followed — still
+    // indented by four spaces — became an indented CODE block, so the
+    // reader saw raw `$s$` in monospace.
+    const { container } = renderContent(
+      '*   **Übergangsmodell ($T$):** Beschreibt, wie sich der Zustand verändert.\n' +
+        "    $$T(s' | s, a)$$\n" +
+        '    wo $s$ der aktuelle Zustand, $a$ die gewählte Aktion und $s\'$ der neue Zustand ist.\n',
+    );
+
+    expect(container.querySelector('pre, code')).toBeNull();
+    expect(container.querySelector('li .katex-display')).not.toBeNull();
+    expect(container.textContent).not.toContain('$s$');
+    expect(container.querySelectorAll('li').length).toBe(1);
+  });
+
   it('leaves prose without math untouched', () => {
     const { container } = renderContent('Plain answer without formulas.');
 

@@ -7,6 +7,7 @@ const {
 } = require('../title');
 const { callCloudLadder, isRateLimit } = require('../quota');
 const { recordUsage } = require('../usage');
+const { parseStoredCorrection } = require('../correction');
 
 // options.isQuotaCoolingDown / markQuotaCooldown: the chat's quota memory
 // (server.js injects it) — the passage-title endpoint shares that ladder.
@@ -52,14 +53,18 @@ module.exports = (db, { isQuotaCoolingDown, markQuotaCooldown } = {}) => {
             AND TRIM(m.content) NOT IN ('*Failed*', '*Interrupted*')) AS answer_count,
         -- Highlight kind of the branch: the color of the highlight it was
         -- opened from (mockup-mindmap-node-final.html — the node's color bar).
-        -- ALL THREE anchor kinds count: a PDF highlight points at its branch
-        -- via highlights.chat_id, a chat-text highlight and a transcript /
-        -- chapter mark via child_chat_id. The third was missing until
-        -- 2026-08-16 (user report with screenshot: video branches sat in the
-        -- mindmap without a color bar).
+        -- ALL FOUR anchor kinds count: a PDF highlight and an HTML-page
+        -- highlight point at their branch via chat_id, a chat-text highlight
+        -- and a transcript / chapter mark via child_chat_id. The transcript
+        -- was missing until 2026-08-16 (user report with screenshot: video
+        -- branches sat in the mindmap without a color bar), the HTML page
+        -- until 2026-12-06 (source parity, CLAUDE.md: a PDF feature is an
+        -- HTML feature in the same change — this one slipped through).
         COALESCE(
           (SELECT h.color FROM highlights h WHERE h.chat_id = c.id
             ORDER BY h.created_at ASC LIMIT 1),
+          (SELECT hh.color FROM html_highlights hh WHERE hh.chat_id = c.id
+            ORDER BY hh.created_at ASC LIMIT 1),
           (SELECT mh.color FROM message_highlights mh WHERE mh.child_chat_id = c.id
             ORDER BY mh.created_at ASC LIMIT 1),
           (SELECT th.color FROM transcript_highlights th WHERE th.child_chat_id = c.id
@@ -152,6 +157,9 @@ module.exports = (db, { isQuotaCoolingDown, markQuotaCooldown } = {}) => {
     const messagesWithAttachments = messages.map(m => ({
       ...m,
       attachments: attachmentsByMsg[m.id] || [],
+      // The correction card's data (ADR-0019) travels as an object, never as
+      // the stored JSON string — the frontend must not parse columns.
+      correction: parseStoredCorrection(m.correction),
     }));
 
     const children = db.prepare(

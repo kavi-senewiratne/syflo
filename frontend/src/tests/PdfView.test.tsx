@@ -7,7 +7,7 @@
  */
 
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRef } from 'react';
 import { PdfView, type PdfViewHandle } from '../components/PdfView';
 import { computeTightLineRects, extractColumnAwareSelectionText } from '../pdf/selection';
@@ -297,6 +297,44 @@ describe('PdfView', () => {
       );
     });
 
+    it('scrollToHighlight mit `from`: erst Scroll, dann Faden, DANN Glühen (Branch-Link)', async () => {
+      // Nutzer-Report 2026-11-20: Der Glow lief, während der Blick noch auf
+      // dem Link im Chat lag. Jetzt zieht sich nach der Scroll-Ruhe erst der
+      // Faden vom Link zur Stelle (jumpThread.ts); der Glow wartet auf ihn.
+      const scrollTo = vi.fn();
+      (HTMLElement.prototype as unknown as { scrollTo: typeof scrollTo }).scrollTo = scrollTo;
+      const ref = createRef<PdfViewHandle>();
+      render(<PdfView ref={ref} pdfUrl="/api/papers/p1/pdf" highlights={[highlight]} />);
+      await waitFor(() => expect(screen.getAllByTestId('pdf-color-highlight-h1').length).toBe(2));
+      // jsdom misst nichts — Rechtecke stubben, sonst gäbe es kein Ziel und
+      // damit (absichtlich) keinen Faden.
+      for (const el of screen.getAllByTestId('pdf-color-highlight-h1')) {
+        el.getClientRects = () => [{ left: 100, top: 300, width: 200, height: 15 }] as unknown as DOMRectList;
+      }
+      const from = document.createElement('span');
+      from.getBoundingClientRect = () => ({ left: 800, top: 20, width: 120, height: 18 }) as DOMRect;
+      document.body.appendChild(from);
+
+      act(() => ref.current!.scrollToHighlight('h1', { from }));
+      expect(scrollTo).toHaveBeenCalled();
+
+      // Nach der Scroll-Ruhe steht der Faden — und die Stelle glüht NOCH NICHT.
+      await waitFor(() => expect(document.querySelector('[data-syflo-jump-thread]')).not.toBeNull());
+      for (const el of screen.getAllByTestId('pdf-color-highlight-h1')) {
+        expect(el).not.toHaveAttribute('data-flash');
+      }
+
+      // Erst wenn der Faden gelandet ist (0,7 s + 0,15 s), setzt der Glow ein.
+      await waitFor(() => {
+        for (const el of screen.getAllByTestId('pdf-color-highlight-h1')) {
+          expect(el).toHaveAttribute('data-flash', 'true');
+        }
+      });
+      // …und der Faden räumt sich weg.
+      await waitFor(() => expect(document.querySelector('[data-syflo-jump-thread]')).toBeNull());
+      from.remove();
+    });
+
     it('unterstreicht eine echte Zwei-Zeilen-Markierung auf BEIDEN Zeilen', async () => {
       // The fixture's two rects are a full line-height apart (gap 16 vs
       // height 12) — a genuine 2-line paragraph highlight, so both lines
@@ -307,6 +345,12 @@ describe('PdfView', () => {
       await waitFor(() => expect(screen.getAllByTestId('pdf-color-highlight-h2').length).toBe(2));
       // Two pages render the same highlight in this fixture, so count per page.
       expect(screen.getAllByTestId('pdf-highlight-underline-h2')).toHaveLength(2);
+      // Fixed ink on the white paper, never a theme token: Matrix flips the
+      // gray scale and a `border-gray-900/50` line vanished (2026-11-20).
+      for (const stroke of screen.getAllByTestId('pdf-highlight-underline-h2')) {
+        expect(stroke.style.borderTopColor).toBe('rgba(15, 23, 42, 0.55)');
+        expect(stroke.className).not.toMatch(/border-gray/);
+      }
       // An unlinked highlight gets no stroke at all.
       expect(screen.queryAllByTestId('pdf-highlight-underline-h1')).toHaveLength(0);
     });
@@ -462,5 +506,81 @@ describe('PdfView', () => {
       expect(onCaptureHighlight).not.toHaveBeenCalled();
       expect(onSelectionFinalized).not.toHaveBeenCalled();
     });
+  });
+});
+
+// ─── Progress edge (design/mockup-pdf-outline.html §09, C6, 2026-11-20) ────
+
+describe('PdfView progress edge', () => {
+  // jsdom lays nothing out: every rect is 0×0 at 0. The edge measures the
+  // heading offsets from the page wrappers, so give each page a height of
+  // 1000 px stacked in order — then "Introduction" (page 1) is above
+  // "Results" (page 3) as on screen.
+  beforeEach(() => {
+    // A scroll container with room below: otherwise jsdom's 0-height view
+    // counts as "scrolled to the bottom" and the last section is current.
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(3000);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const m = /^pdf-page-(\d+)$/.exec(this.getAttribute?.('data-testid') ?? '');
+      const top = m ? (Number(m[1]) - 1) * 1000 : 0;
+      const height = m ? 1000 : 0;
+      return { top, bottom: top + height, left: 0, right: 600, width: 600, height, x: 0, y: top, toJSON() {} } as DOMRect;
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const outline = [
+    { title: 'Introduction', level: 1, pageNumber: 1, top: 80 },
+    { title: 'Method', level: 1, pageNumber: 2, top: 0 },
+    { title: 'Model', level: 2, pageNumber: 2, top: 300 },
+    { title: 'Results', level: 1, pageNumber: 3, top: 0 },
+  ];
+
+  it('stays hidden for a PDF without bookmarks', async () => {
+    loadPdfDocument.mockResolvedValue({
+      numPages: 3, renderPage, renderTextLayer, getPageSize, getOutline: async () => [],
+    });
+    render(<PdfView pdfUrl="/api/papers/p1/pdf" />);
+    await waitFor(() => expect(screen.getAllByTestId('pdf-page-canvas').length).toBe(3));
+    expect(screen.queryByTestId('pdf-outline-edge')).not.toBeInTheDocument();
+  });
+
+  it('lists the sections, one edge segment per top-level section, and jumps on a click', async () => {
+    loadPdfDocument.mockResolvedValue({
+      numPages: 3, renderPage, renderTextLayer, getPageSize, getOutline: async () => outline,
+    });
+    render(<PdfView pdfUrl="/api/papers/p1/pdf" />);
+    // Before any scrolling the first section is current. The bar mounts
+    // with the outline and fills in a passive effect, so wait for the text.
+    await waitFor(() => expect(screen.getByTestId('pdf-outline-current')).toHaveTextContent('Introduction'));
+    expect(screen.getByTestId('pdf-outline-counter')).toHaveTextContent('1 / 3');
+    expect(screen.getAllByTestId(/^pdf-outline-segment-/).length).toBe(3);
+
+    fireEvent.click(screen.getByTestId('pdf-outline-bar'));
+    const menu = screen.getByTestId('pdf-outline-menu');
+    expect(menu).toHaveTextContent('Model');
+    expect(screen.getByTestId('pdf-outline-item-0')).toHaveAttribute('aria-current', 'true');
+
+    const container = screen.getByTestId('pdf-scroll-container');
+    const scrollTo = vi.fn();
+    (container as HTMLElement & { scrollTo: unknown }).scrollTo = scrollTo;
+    fireEvent.click(screen.getByTestId('pdf-outline-item-3'));
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+    expect(screen.queryByTestId('pdf-outline-menu')).not.toBeInTheDocument();
+    // The page indicator follows the jump target.
+    expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('3 / 3');
+  });
+
+  it('closes the list on Escape', async () => {
+    loadPdfDocument.mockResolvedValue({
+      numPages: 3, renderPage, renderTextLayer, getPageSize, getOutline: async () => outline,
+    });
+    render(<PdfView pdfUrl="/api/papers/p1/pdf" />);
+    await waitFor(() => expect(screen.getByTestId('pdf-outline-edge')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('pdf-outline-bar'));
+    expect(screen.getByTestId('pdf-outline-menu')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('pdf-outline-menu')).not.toBeInTheDocument();
   });
 });

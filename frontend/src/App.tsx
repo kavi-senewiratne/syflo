@@ -28,11 +28,16 @@ import { ModelPicker } from './components/ChatArea/ModelPicker';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { FeedbackDialog } from './components/FeedbackDialog';
 import { MindMap, findRoot } from './components/MindMap';
+import { BookmarkCard } from './components/BookmarkCard';
+import type { DropSpot } from './bookmark/dropZones';
 import { branchSourceJump } from './chat/branchSource';
+import { findChildByPassage, loadBranchEntries, saveBranchEntries, type BranchEntry } from './chat/branchEntry';
 import { ParentContextPane } from './components/ParentContextPane';
-import { MathText } from './components/MathText';
+import { MathText, plainMathText } from './components/MathText';
+import { overflowTip } from './overflowTip';
 import { PdfView, type PdfHighlightSelection, type PdfViewHandle } from './components/PdfView';
-import { HighlightActionsMenu } from './components/PdfView/HighlightActionsMenu';
+import { DeleteHighlightDialog } from './components/DeleteHighlightDialog';
+import { DeleteNoteDialog } from './components/DeleteNoteDialog';
 import { PaperSearchModal } from './components/PaperSearch';
 import { YouTubeSearchModal } from './components/YouTubeSearch';
 import { structurePrompt } from './components/YouTubeSearch/autoPrompt';
@@ -46,7 +51,21 @@ import { isAbandonedChat } from './chat/abandoned';
 import { pickOverviewMessage, overviewStopsShort } from './markdown/chapters';
 import { formatDuration } from './video/format';
 import { FloatingPopup } from './components/FloatingPopup';
+
+// An existing mark shown in the selection popup — which table it lives in,
+// its passage, its color, the chat branched from it (if any) and, for a chat
+// mark, the chat its message lives in (the API that owns it).
+interface PopupMark {
+  kind: NoteHighlightKind;
+  id: string;
+  text: string;
+  color: HighlightColor;
+  linkedChatId: string | null;
+  ownerChatId: string | null;
+}
 import { HighlightsDrawer } from './components/HighlightsDrawer';
+import { NotesPage } from './components/NotesPage';
+import { groupNotes } from './components/NotesPage/groupNotes';
 import { api, StreamFailedError, TreeHasSourceError } from './api';
 import { TextSmoother } from './streaming/TextSmoother';
 import { orderMessages } from './chat/messageOrder';
@@ -62,7 +81,8 @@ import { useChatHighlights } from './hooks/useChatHighlights';
 import { invalidateTreeHighlights } from './hooks/useTreeHighlights';
 import { contextAroundSelection } from './pdf/selection';
 import { CLOUD_PROVIDERS, FAILED_MARKER, INTERRUPTED_MARKER } from './types';
-import type { Aside, Category, Chat, ChatDetail, ChatSelection, ComposerQuote, FailoverInfo, Highlight, HighlightColor, HtmlHighlight, HtmlSource, LLMProvider, LocalAttachment, Message, MessageHighlight, OllamaModelInfo, Paper, PaperReference, Registry, SearchResult, Settings, ToolEvent, TranscriptHighlight, TreeHighlight, Video, VideoSearchResult, WordPopup } from './types';
+import type { Aside, Category, Chat, ChatDetail, ChatSelection, ComposerQuote, FailoverInfo, Highlight, HighlightColor, HtmlHighlight, HtmlSource, LLMProvider, LocalAttachment, Message, MessageHighlight, OllamaModelInfo, Paper, PaperReference, Registry, SearchResult, Settings, ToolEvent, TranscriptHighlight, TreeHighlight, Video, VideoSearchResult, WordPopup, Note, NoteHighlightKind, NoteOverviewItem, Bookmark, BookmarkOverview } from './types';
+import { withCorrectionFrom } from './components/ChatArea/correctionSwap';
 
 /**
  * Every chat id in a node's subtree, the node itself included. Deleting a chat
@@ -152,7 +172,54 @@ export default function App() {
   const [activeChat, setActiveChat] = useState<ChatDetail | null>(null);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<'chat' | 'mindmap'>('chat');
+  const [viewMode, setViewMode] = useState<'chat' | 'mindmap' | 'notes'>('chat');
+
+  // ─── Notes (design/mockup-notes.html, decided 2026-11-20) ────────────────
+  // Every note of every tree: feeds the sidebar's tree list (counts) and the
+  // all-notes page. Loaded once, reloaded after every note mutation.
+  const [allNotes, setAllNotes] = useState<NoteOverviewItem[]>([]);
+  const [allNotesLoading, setAllNotesLoading] = useState(false);
+  const reloadAllNotes = useCallback(() => {
+    setAllNotesLoading(true);
+    api
+      .listAllNotes()
+      .then(setAllNotes)
+      .catch((err: unknown) => console.error('Failed to load notes:', err))
+      .finally(() => setAllNotesLoading(false));
+  }, []);
+  useEffect(() => { reloadAllNotes(); }, [reloadAllNotes]);
+  const noteGroups = useMemo(() => groupNotes(allNotes), [allNotes]);
+  // Marks that carry a note — the bubble and the PDF draw their 3 px edge.
+  const notedHighlightIds = useMemo(
+    () => new Set(allNotes.filter((n) => n.highlightId).map((n) => n.highlightId as string)),
+    [allNotes],
+  );
+  // An EXISTING mark opened in the selection popup (design/mockup-highlight-
+  // popup-full.html, variant B, decided 2026-11-20). A click on a mark used
+  // to open a small recolor/note/delete menu; now it opens the same popup a
+  // fresh selection gets, acting on THIS mark: the color row recolors it, the
+  // note field edits its note, the trash deletes it, and a mark that already
+  // has a chat offers that chat instead of a second branch. The per-surface
+  // pending refs are filled from the mark, so every popup action (pick, ask,
+  // branch) finds the saved id where it always looked.
+  const [popupMark, setPopupMark] = useState<PopupMark | null>(null);
+  // The question before a mark with a note or a linked chat is deleted
+  // (mockup §02); a bare mark deletes without one.
+  const [deleteMarkPrompt, setDeleteMarkPrompt] = useState<{ mark: PopupMark; hasNote: boolean } | null>(null);
+  // The question before a note is deleted from its right-click menu (user
+  // rule 2026-11-22: every delete asks first).
+  const [deleteNotePrompt, setDeleteNotePrompt] = useState<{ id: string; text: string; hasMark: boolean } | null>(null);
+  // The free `/note` notes of the open chat — the lines between its bubbles.
+  const [chatNotes, setChatNotes] = useState<Note[]>([]);
+  // The note of the highlight behind the open selection popup: null until a
+  // color pick has persisted the mark (then the popup shows its field).
+  const [popupNote, setPopupNote] = useState<{ kind: NoteHighlightKind; id: string; text: string } | null>(null);
+  // Sidebar click in notes mode → the page scrolls to that tree. The tick
+  // lets a second click on the same tree scroll again.
+  const [noteFocus, setNoteFocus] = useState<{ rootChatId: string; tick: number } | null>(null);
+  // A jump from the notes page into a tree that is not open yet: resolved
+  // by the effect below once the target chat and its marks have loaded.
+  const pendingNoteJumpRef = useRef<NoteOverviewItem | null>(null);
   const [loadingChat, setLoadingChat] = useState(false);
 
   // Whether the left sidebar is collapsed to a slim rail. Persisted so the
@@ -400,31 +467,33 @@ export default function App() {
     nextValue: (e, start) => start.startWidth + (start.startX - e.clientX),
   });
 
-  // Height of the mind-map pane (as % of the column), when the mind-map view
-  // is open above the chat. Same drag pattern as the chat column divider;
-  // stored as a percentage so it adapts to window resizes.
-  const MAP_PANE_MIN_PCT = 20;
-  const MAP_PANE_MAX_PCT = 80;
-  const [mapPaneHeightPct, mapPaneResize] = usePaneResize({
-    storageKey: 'syflo.mapPaneHeight',
-    fallback: 50,
-    min: MAP_PANE_MIN_PCT,
-    max: MAP_PANE_MAX_PCT,
-    // The container height must be read at pointerdown: once the drag starts,
-    // the pane it belongs to is the thing being resized.
-    startDrag: (e, pct) => ({
-      startY: e.clientY,
-      startPct: pct,
-      containerH: (e.currentTarget.parentElement as HTMLElement).clientHeight || 1,
-    }),
-    nextValue: (e, start) =>
-      start.startPct + ((e.clientY - start.startY) / start.containerH) * 100,
-  });
+  // The mind map takes the whole middle column since 2026-12-05 (ADR-0020,
+  // design/mockup-learning-map.html §00); the drag handle and its stored
+  // percentage are gone with the strip.
 
   // popup: the word the user right-clicked on, plus its screen coordinates
   const [popup, setPopup] = useState<WordPopup | null>(null);
   const [explanation, setExplanation] = useState('');
   const [loadingExplanation, setLoadingExplanation] = useState(false);
+  // The definition is remembered with the mark (ADR-0017, 2026-11-20): the
+  // popup asked the model for the same passage on every click. The last
+  // answer that was a real definition (not an error line) waits here until
+  // a mark exists to hang it on — the mark may be created after the answer
+  // arrived (a swatch click) or before (an existing mark opened the popup).
+  const explanationRef = useRef<{ text: string; ok: boolean }>({ text: '', ok: false });
+  const definitionMarkRef = useRef<{ kind: NoteHighlightKind; id: string } | null>(null);
+  const explainRunRef = useRef(0);
+  const rememberDefinition = (kind: NoteHighlightKind, id: string) => {
+    // The mark is hung up first: a swatch clicked while the model still
+    // answers used to leave the answer homeless (2026-11-22: the popup
+    // reloaded the definition on the next click of that mark).
+    definitionMarkRef.current = { kind, id };
+    const { text, ok } = explanationRef.current;
+    if (!ok) return;
+    Promise.resolve()
+      .then(() => api.saveHighlightDefinition(kind, id, text))
+      .catch((err) => console.error('Failed to remember the definition:', err));
+  };
 
   // Persistent colored highlights on the tree's PDF (Slice 04). Scoped to
   // the bound paper; empty while no PDF is open.
@@ -486,13 +555,6 @@ export default function App() {
   const [popupHasPdfSelection, setPopupHasPdfSelection] = useState(false);
   // The color the next highlight gets (ring + checkmark in the popup).
   const [activeColor, setActiveColor] = useState<HighlightColor>('yellow');
-  // Actions menu for an existing highlight (recolor / delete / open chat).
-  const [highlightMenu, setHighlightMenu] = useState<{
-    highlight: Highlight;
-    x: number;
-    y: number;
-  } | null>(null);
-
   // ─── Chat-Text-Highlights + "Ask in chat" (mockup-chat-highlights-…) ──────
 
   // No-PDF branch layout: while a branch chat is active and its tree has no
@@ -514,6 +576,21 @@ export default function App() {
   const hlApiFor = (chatId: string) =>
     chatId === parentContext?.id ? parentChatHl : activeChatHl;
 
+  // The door each branch was last entered through (chat/branchEntry.ts,
+  // 2026-11-22): "Branch from" and a mind-map click jump back to THAT
+  // anchor, not to the highest-ranked one.
+  const branchEntriesRef = useRef<Map<string, BranchEntry>>(loadBranchEntries());
+  const rememberBranchEntry = (chatId: string, entry: BranchEntry) => {
+    branchEntriesRef.current.set(chatId, entry);
+    saveBranchEntries(branchEntriesRef.current);
+  };
+  // A branch-word link in a bubble is a door too: the message it sits in is
+  // the way back (no mark to flash, the message scrolls into view).
+  const handleBranchWordClick = async (chatId: string, from?: { chatId: string; messageId: string }) => {
+    if (from) rememberBranchEntry(chatId, { kind: 'word', chatId: from.chatId, messageId: from.messageId });
+    await handleSelectChat(chatId);
+  };
+
   // Selection captured from a chat bubble at mouseup time — the chat twin
   // of pendingPdfSelectionRef.
   const pendingChatSelectionRef = useRef<ChatSelection | null>(null);
@@ -531,22 +608,6 @@ export default function App() {
   // Chat twin of pdfHighlightCreatePromiseRef — same race, same fix.
   const chatHighlightCreatePromiseRef = useRef<Promise<unknown> | null>(null);
   const [popupHasChatSelection, setPopupHasChatSelection] = useState(false);
-
-  // Actions menu for an existing chat-text highlight (recolor / delete).
-  const [chatHighlightMenu, setChatHighlightMenu] = useState<{
-    highlight: MessageHighlight;
-    x: number;
-    y: number;
-  } | null>(null);
-
-  // Actions menu for an existing video mark (transcript or chapter) — the
-  // third surface, same menu component and same click gesture as chat and
-  // PDF (parity request 2026-09-10).
-  const [videoHighlightMenu, setVideoHighlightMenu] = useState<{
-    highlight: TranscriptHighlight;
-    x: number;
-    y: number;
-  } | null>(null);
 
   // Die "blaue Markierung" sichtbar halten, solange das Popup offen ist
   // (Nutzerkorrektur 2026-07-22): die native Selektion kollabiert beim Klick
@@ -671,7 +732,7 @@ export default function App() {
   // Die wählbaren Eltern für /branch: der Baum, in dem der aktive Chat steht.
   const branchTargets = useMemo(() => branchTargetsFor(chats, activeChatId), [chats, activeChatId]);
 
-  const handleOpenTopicBranch = async (topic: string, parentId: string) => {
+  const handleOpenTopicBranch = async (topic: string, parentId: string, attachments: LocalAttachment[] = []) => {
     try {
       // Same title path as every other branch: the tree never shows a raw
       // passage, and a slow model never holds the branch hostage.
@@ -682,9 +743,11 @@ export default function App() {
       await refreshTree();
       await handleSelectChat(child.id, parentId);
       // targetChatId: activeChatId lags the switch by one render.
-      await handleSendMessage(topic, [], child.id);
+      await handleSendMessage(topic, attachments, child.id);
     } catch (err) {
       console.error('/branch failed:', err);
+      // Rethrown so the composer can give the attachments back.
+      throw err;
     }
   };
 
@@ -781,10 +844,61 @@ export default function App() {
   }, [activeChat?.id, activeChat?.parent_id, treePaper]);
 
   // Re-fetch the sidebar tree whenever a chat is created, renamed, or deleted.
+  // Bookmarks (ADR-0022): one per tree, newest first. Loaded with the tree
+  // and after every bookmark change; a deleted tree takes its bookmark along
+  // (ON DELETE CASCADE), so the list is re-read rather than patched.
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const bookmarksRef = useRef<Bookmark[]>([]);
+  const refreshBookmarks = useCallback(async () => {
+    try {
+      const list = await api.getBookmarks();
+      bookmarksRef.current = list;
+      setBookmarks(list);
+      return list;
+    } catch {
+      return bookmarksRef.current;
+    }
+  }, []);
+  // ─── Bookmark (ADR-0022, design/mockup-resume.html) ───
+  const lastRootRef = useRef<string | null>(null);
+  const forceArriveRef = useRef(false);
+  const [bookmarkArriveTick, setBookmarkArriveTick] = useState(0);
+  const [bookmarkEditTick, setBookmarkEditTick] = useState(0);
+  const [bookmarkOverview, setBookmarkOverview] = useState<BookmarkOverview | null>(null);
+  const [bookmarkOverviewError, setBookmarkOverviewError] = useState<string | null>(null);
+  // The map opened from the bookmark card: enters from below, leaves the
+  // same way, and the chat under it dims (mockup §09).
+  const [mapFromBookmark, setMapFromBookmark] = useState(false);
+  const [mapClosing, setMapClosing] = useState(false);
+  // The card a first click on the map chose (mockup-learning-map §16 A): the
+  // next click, Enter or its door opens the chat; Escape lets go of it first.
+  const [mapSelectedId, setMapSelectedId] = useState<string | null>(null);
+  const [mapAutoRoundTick, setMapAutoRoundTick] = useState(0);
+  // True right after a drop: the card holds the note field and "Save".
+  const [bookmarkNoteEditing, setBookmarkNoteEditing] = useState(false);
+  // Bumped when the card folds (chevron, "Save", Enter, Escape): every
+  // surface closes its card and keeps the bare symbol (mockup §11, 2026-12-15).
+  const [bookmarkCloseTick, setBookmarkCloseTick] = useState(0);
+  const closeBookmarkCard = () => {
+    setBookmarkNoteEditing(false);
+    setBookmarkCloseTick((t) => t + 1);
+  };
+  const startBookmarkArrival = (bm: Bookmark) => {
+    setViewMode('chat');
+    setBookmarkNoteEditing(false);
+    setBookmarkOverview(null);
+    setBookmarkOverviewError(null);
+    api.getBookmarkOverview(bm.id)
+      .then((o) => { if (bookmarksRef.current.some((b) => b.id === bm.id)) setBookmarkOverview(o); })
+      .catch((err: Error) => setBookmarkOverviewError(err.message));
+    setBookmarkArriveTick((t) => t + 1);
+  };
+
   const refreshTree = useCallback(async () => {
     const tree = await api.getTree();
     chatsRef.current = tree;
     setChats(tree);
+    void refreshBookmarks();
     // The chat header reads activeChat.title, a separate state object: mirror
     // the fresh tree title into it, or the header keeps showing the stale
     // "New Chat" after the backend auto-titles the first answer.
@@ -801,10 +915,135 @@ export default function App() {
       const fresh = findById(tree, prev.id);
       return fresh && fresh.title !== prev.title ? { ...prev, title: fresh.title } : prev;
     });
-  }, []);
+  }, [refreshBookmarks]);
 
   // Load the sidebar tree on initial render.
   useEffect(() => { refreshTree(); }, [refreshTree]);
+
+  // The next start (ADR-0022 §05): with a bookmark waiting and no chat open
+  // yet, Syflo opens the newest bookmark's chat by itself — once.
+  const startupOpenedRef = useRef(false);
+  useEffect(() => {
+    if (startupOpenedRef.current || chats.length === 0 || bookmarks.length === 0) return;
+    if (activeChatIdRef.current) { startupOpenedRef.current = true; return; }
+    const newest = bookmarks.find((b) => findRoot(chats, b.chat_id));
+    if (!newest) return;
+    startupOpenedRef.current = true;
+    void handleSelectChat(newest.chat_id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chats, bookmarks]);
+
+  // Sidebar clicks (ADR-0022): a tree's root row opens the tree where the
+  // bookmark is; any other row opens exactly what was clicked.
+  const handleSidebarSelect = (id: string) => {
+    const bm = bookmarksRef.current.find((b) => b.root_chat_id === id);
+    const target = bm && findChatInTree(chatsRef.current, bm.chat_id) ? bm.chat_id : id;
+    if (bm && target === bm.chat_id && target === activeChatIdRef.current) {
+      // Already on the bookmark's chat (back from the list): every open of
+      // the tree greets the learner there — film and card, not a bare jump.
+      startBookmarkArrival(bm);
+      return;
+    }
+    void handleSelectChat(target);
+  };
+  const activeRootId = findRoot(chats, activeChatId)?.id ?? null;
+  const activeBookmark = activeRootId ? bookmarks.find((b) => b.root_chat_id === activeRootId) ?? null : null;
+  const handleDropBookmark = async (spot: DropSpot) => {
+    const chatId = activeChatIdRef.current;
+    if (!chatId) return;
+    try {
+      const saved = await api.setBookmark(chatId, { kind: spot.kind, anchor: spot.anchor });
+      const next = [saved, ...bookmarksRef.current.filter((b) => b.id !== saved.id)];
+      bookmarksRef.current = next;
+      setBookmarks(next);
+      lastRootRef.current = saved.root_chat_id;
+      // The card opens AT ONCE at the drop, note field inside it, no film and
+      // no flash (user, 2026-12-14: "sollte automatisch diese Box öffnen ohne
+      // Animation"); the coach lines fill in when the overview is here. The
+      // arrival tick goes back to 0: a surface that gets the bookmark now
+      // (done → new drop, chat → PDF) must not see an old tick as a new
+      // arrival — that made the mark flash on the drop (user, 2026-12-14).
+      setBookmarkArriveTick(0);
+      setBookmarkOverview(null);
+      setBookmarkOverviewError(null);
+      api.getBookmarkOverview(saved.id)
+        .then((o) => { if (bookmarksRef.current.some((b) => b.id === saved.id)) setBookmarkOverview(o); })
+        .catch((err: Error) => setBookmarkOverviewError(err.message));
+      setBookmarkNoteEditing(true);
+      setBookmarkEditTick((t) => t + 1);
+    } catch (err) {
+      console.error('bookmark not saved', err);
+    }
+  };
+  const handleSaveBookmarkNote = async (text: string) => {
+    const bm = activeBookmark;
+    if (!bm) return;
+    const saved = await api.updateBookmarkNote(bm.id, text);
+    const next = bookmarksRef.current.map((b) => (b.id === saved.id ? saved : b));
+    bookmarksRef.current = next;
+    setBookmarks(next);
+  };
+  const handleBookmarkDone = async () => {
+    const bm = activeBookmark;
+    if (!bm) return;
+    await api.deleteBookmark(bm.id);
+    const next = bookmarksRef.current.filter((b) => b.id !== bm.id);
+    bookmarksRef.current = next;
+    setBookmarks(next);
+    setBookmarkOverview(null);
+  };
+  const jumpToBookmark = () => {
+    const bm = activeBookmark;
+    if (!bm) return;
+    if (bm.kind === 'chat') {
+      if (bm.chat_id !== activeChatIdRef.current) {
+        forceArriveRef.current = true;
+        void handleSelectChat(bm.chat_id);
+      } else {
+        chatAreaRef.current?.scrollToBookmark();
+      }
+      return;
+    }
+    if (bm.kind === 'pdf') pdfViewRef.current?.scrollToBookmark();
+    if (bm.kind === 'html') htmlPaneRef.current?.scrollToBookmark();
+    if (bm.kind === 'video') videoPaneRef.current?.scrollToBookmark();
+  };
+  const [mapRoundIds, setMapRoundIds] = useState<string[]>([]);
+  const handleBookmarkTest = () => {
+    setMapRoundIds(bookmarkOverview?.candidateIds ?? []);
+    setMapFromBookmark(true);
+    setMapAutoRoundTick((t) => t + 1);
+    setViewMode('mindmap');
+  };
+  // Leaving the map — from the bookmark, the sidebar switch, Escape, a coach
+  // card or the review card's quote (user, 2026-12-17: "flüssiger Übergang
+  // bitte"): it sinks for one beat before it unmounts, and the chat under it
+  // brightens again. One scene change for every way in and out.
+  const mapClosingTimerRef = useRef<number | null>(null);
+  const wasMapRef = useRef(false);
+  useEffect(() => {
+    const wasMap = wasMapRef.current;
+    wasMapRef.current = viewMode === 'mindmap';
+    if (viewMode === 'mindmap' || !wasMap) return;
+    setMapClosing(true);
+    setMapFromBookmark(false);
+    mapClosingTimerRef.current = window.setTimeout(() => setMapClosing(false), 230);
+    return () => { if (mapClosingTimerRef.current) window.clearTimeout(mapClosingTimerRef.current); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode]);
+  const bookmarkCardNode = activeBookmark ? (
+    <BookmarkCard
+      key={activeBookmark.id}
+      overview={bookmarkOverview}
+      overviewError={bookmarkOverviewError}
+      note={activeBookmark.note}
+      noteEditing={bookmarkNoteEditing}
+      onSaveNote={handleSaveBookmarkNote}
+      onCollapse={closeBookmarkCard}
+      onDone={handleBookmarkDone}
+      onTest={handleBookmarkTest}
+    />
+  ) : null;
 
   // Model system at startup: load settings, installed vision models and
   // the model registry (ADR-0008). All non-fatal — without a backend the
@@ -951,6 +1190,20 @@ export default function App() {
       setTreePaper(paper);
       setTreeVideo(video);
       setTreeHtml(html);
+      // Entering a tree that holds a bookmark (ADR-0022 §05/§06): when the
+      // loaded chat is the bookmark's own, the arrival film plays — once per
+      // entry, or again on an explicit jump (forceArrive).
+      const rootId = findRoot(chatsRef.current, id)?.id ?? id;
+      const entering = rootId !== lastRootRef.current;
+      lastRootRef.current = rootId;
+      const bm = bookmarksRef.current.find((b) => b.root_chat_id === rootId);
+      if (bm && bm.chat_id === id && (entering || forceArriveRef.current)) {
+        forceArriveRef.current = false;
+        startBookmarkArrival(bm);
+      } else {
+        forceArriveRef.current = false;
+        setBookmarkArriveTick(0);
+      }
       // Prefix-Warm-up (fire-and-forget): das lokale Modell liest Paper +
       // Historie schon jetzt ein — die erste Frage trifft auf warmen Cache.
       // Nicht während ein Stream in diesem Chat läuft (der Prefix ist dann
@@ -1539,6 +1792,7 @@ export default function App() {
           info?: { model?: string; current?: { chatId: string; question: string } },
         ) => void;
         onStarted: (userMessage: Message) => void;
+        onCorrecting: () => void;
         onRateLimit: (info: { retryInSeconds: number; attempt: number; scope?: 'requests' | 'tokens'; model?: string }) => void;
         // Visible retry on the SAME model after a 503 (mockup-truncated-answer
         // §02): the shape the SSE event carries, mirroring api.sendMessage.
@@ -1668,6 +1922,22 @@ export default function App() {
             stream.failover = merged;
             patchAssistant({ failover: merged });
           },
+          onCorrecting: () => {
+            // The question is being corrected before it is asked (ADR-0019):
+            // the ring sits under the optimistic bubble; `started` replaces
+            // the bubble with the corrected question, flag and all.
+            setActiveChat(prev => {
+              if (!prev || prev.id !== chatId) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === tempUserId || (stream.reaskQuestionId != null && m.id === stream.reaskQuestionId)
+                    ? { ...m, correcting: true }
+                    : m,
+                ),
+              };
+            });
+          },
           onStarted: (userMessage) => {
             // Der Job ist an der Reihe; die Frage ist jetzt persistiert.
             // Optimistische Frage durch die persistierte ersetzen (echter
@@ -1686,8 +1956,12 @@ export default function App() {
               return {
                 ...prev,
                 messages: prev.messages.map(m =>
-                  m.id === tempUserId
-                    ? userMessage
+                  // The persisted question also replaces ITSELF (same id): a
+                  // reworded question (ADR-0017) arrives here corrected
+                  // (ADR-0019), and the retry of a corrected question
+                  // brings its card back.
+                  m.id === tempUserId || m.id === userMessage.id
+                    ? withCorrectionFrom(m, userMessage)
                     : m.id === tempAssistantId
                       ? { ...m, created_at: stream.createdAt, queuedAhead: undefined, queuedModel: undefined, queuedCurrent: undefined }
                       : m,
@@ -1954,6 +2228,72 @@ export default function App() {
       api.regenerateMessage(chatId, stream.regenerateOfId ?? undefined, h.onDelta, h.onToolEvent, {
         think: thinkByChat[chatId] || undefined,
         ...(provider ? { provider } : {}),
+        ...h.opts,
+      }),
+    );
+  };
+
+  // "Ask differently" (design/mockup-ask-again.html, 2026-11-20): the chat's
+  // last question gets new wording; the old answer goes, the question keeps
+  // its id and place, and the new answer streams under it. Built on the
+  // regenerate machinery: isRegenerate keeps the placeholder's own timestamp
+  // (right after the question) instead of jumping to the question's.
+  const handleReaskMessage = (question: Message, content: string) => {
+    const chat = activeChat;
+    if (!chat) return;
+    const chatId = chat.id;
+    const ordered = orderMessages(chat.messages);
+    const idx = ordered.findIndex(m => m.id === question.id);
+    if (idx === -1) return;
+    // Everything after the question is the old answer (and its markers).
+    const stale = new Set(ordered.slice(idx + 1).map(m => m.id));
+
+    const tempAssistantId = `temp-assistant-${crypto.randomUUID()}`;
+    const stream: ActiveStream = {
+      chatId,
+      tempUserId: `temp-user-${crypto.randomUUID()}`,
+      tempAssistantId,
+      userContent: content,
+      content: '',
+      reasoning: '',
+      sources: [],
+      createdAt: new Date().toISOString(),
+      queuedAhead: null,
+      queuedModel: null,
+      queuedCurrent: null,
+      started: false,
+      rateLimit: null,
+      overloaded: null,
+      failover: null,
+      smoother: null,
+      isRegenerate: true,
+      regenerateOfId: null,
+      reaskQuestionId: question.id,
+      abort: new AbortController(),
+    };
+    activeStreamsRef.current.set(tempAssistantId, stream);
+    syncStreamIndicators();
+    setActiveChat(prev =>
+      prev && prev.id === chatId
+        ? {
+            ...prev,
+            messages: [
+              ...prev.messages
+                .filter(m => !stale.has(m.id))
+                // The old card belonged to the old wording (ADR-0019).
+                .map(m => (m.id === question.id ? { ...m, content, correction: null } : m)),
+              { id: tempAssistantId, chat_id: chatId, role: 'assistant', content: '', created_at: stream.createdAt },
+            ],
+          }
+        : prev,
+    );
+    // The old pair's highlights are gone server-side; the drawer and the
+    // bubbles must stop painting them.
+    activeChatHl.reload();
+
+    void runMessageStream(stream, (h) =>
+      api.reaskMessage(chatId, question.id, content, h.onDelta, h.onToolEvent, {
+        think: thinkByChat[chatId] || undefined,
         ...h.opts,
       }),
     );
@@ -2419,11 +2759,6 @@ export default function App() {
   const [popupHasHtmlSelection, setPopupHasHtmlSelection] = useState(false);
   const savedHtmlHighlightIdRef = useRef<string | null>(null);
   const htmlHighlightCreatePromiseRef = useRef<Promise<HtmlHighlight> | null>(null);
-  const [htmlHighlightMenu, setHtmlHighlightMenu] = useState<{
-    highlight: HtmlHighlight;
-    x: number;
-    y: number;
-  } | null>(null);
 
   // Forget the captured HTML passage and drop the page's native selection, so
   // the blue selection does not outlive the popup that acted on it.
@@ -2432,6 +2767,17 @@ export default function App() {
     pendingHtmlSelectionRef.current = null;
     savedHtmlHighlightIdRef.current = null;
     setPopupHasHtmlSelection(false);
+  };
+
+  // A mousedown in the page closes the popup like a mousedown anywhere else
+  // would (user report 2026-12-02: the popup over the HTML source only closed
+  // on its X). The page collapsed its own selection on that mousedown, so
+  // only the bookkeeping is dropped — no clear-selection goes back to it,
+  // which could cut into the drag-select that starts with the same click.
+  const handleHtmlPointerDown = () => {
+    if (!popup) return;
+    pendingHtmlSelectionRef.current = null;
+    handleClosePopup();
   };
 
   const handleHtmlSelection = (sel: HtmlPaneSelection) => {
@@ -2474,10 +2820,23 @@ export default function App() {
     void openPopupWithExplanation({ word: sel.text, context, x, y });
   };
 
-  const openPopupWithExplanation = async (wordPopup: WordPopup) => {
+  const openPopupWithExplanation = async (
+    wordPopup: WordPopup,
+    // The existing mark behind this popup, if any: its stored definition is
+    // served instead of a new model call, and a fresh answer is stored to it.
+    mark: { kind: NoteHighlightKind; id: string } | null = null,
+  ) => {
     setPopup(wordPopup);
+    setPopupNote(null);
+    // A fresh selection is not a mark: no trash, no linked chat.
+    setPopupMark(null);
     setExplanation('');
     setLoadingExplanation(true);
+    explanationRef.current = { text: '', ok: false };
+    definitionMarkRef.current = mark;
+    // A popup opened later owns the refs: an answer for an earlier popup
+    // must neither show up nor be stored under the newer mark.
+    const run = ++explainRunRef.current;
     // Title lookup starts NOW, in parallel with the definition: the user
     // spends a moment reading the popup, so by the time they hit "ask in a
     // new chat" the title is usually there and the branch appears with its
@@ -2489,19 +2848,36 @@ export default function App() {
         || pendingHtmlSelectionRef.current,
     );
     pendingTitleRef.current = isPassage ? startPassageTitle(wordPopup.word) : null;
+    if (mark) {
+      const stored = await Promise.resolve(api.getHighlightDefinition(mark.kind, mark.id)).catch(() => null);
+      if (run !== explainRunRef.current) return;
+      if (stored) {
+        explanationRef.current = { text: stored, ok: true };
+        setExplanation(stored);
+        setLoadingExplanation(false);
+        return;
+      }
+    }
     try {
       // chatId für KV-Prefix-Sharing: die Erklärung nutzt den Gesprächs-
       // Cache, statt ihn zu verdrängen (2026-07-25).
       const res = await api.explainWord(wordPopup.word, wordPopup.context, activeChatIdRef.current ?? undefined);
+      if (run !== explainRunRef.current) return;
       setExplanation(res.explanation || S.noDefinition);
+      if (res.explanation) {
+        explanationRef.current = { text: res.explanation, ok: true };
+        const target = definitionMarkRef.current;
+        if (target) rememberDefinition(target.kind, target.id);
+      }
     } catch (err) {
       // Without a catch, a backend/Ollama failure produced an empty popup with
       // no feedback. Surface the error so the user knows what happened.
+      if (run !== explainRunRef.current) return;
       const msg = err instanceof Error ? err.message : S.unknownError;
       setExplanation(S.couldNotLoadDefinition(msg));
       console.error('explainWord failed:', err);
     } finally {
-      setLoadingExplanation(false);
+      if (run === explainRunRef.current) setLoadingExplanation(false);
     }
   };
 
@@ -2545,6 +2921,7 @@ export default function App() {
       const saved = savedHtmlHighlightIdRef.current;
       if (saved) {
         await htmlHl.recolor(saved, color);
+        setPopupNote((n) => n ?? { kind: 'html', id: saved, text: '' });
         return;
       }
       const createPromise = htmlHl.create({ color, anchor: htmlSel.anchor, section: htmlSel.section });
@@ -2552,6 +2929,8 @@ export default function App() {
       try {
         const created = await createPromise;
         savedHtmlHighlightIdRef.current = created.id;
+        setPopupNote((n) => n ?? { kind: 'html', id: created.id, text: '' });
+        rememberDefinition('html', created.id);
       } catch (err) {
         console.error('Failed to save the HTML highlight:', err);
       } finally {
@@ -2569,6 +2948,7 @@ export default function App() {
       if (saved) {
         const updated = await api.updateTranscriptHighlight(saved, { color });
         if (updated) setTranscriptHighlights(prev => prev.map(h => (h.id === saved ? updated : h)));
+        setPopupNote((n) => n ?? { kind: 'transcript', id: saved, text: '' });
         return;
       }
       const createPromise = api.createTranscriptHighlight(treeVideo.id, {
@@ -2585,6 +2965,8 @@ export default function App() {
         if (created) {
           savedTranscriptHighlightIdRef.current = created.id;
           setTranscriptHighlights(prev => [...prev, created]);
+          setPopupNote((n) => n ?? { kind: 'transcript', id: created.id, text: '' });
+          rememberDefinition('transcript', created.id);
         }
       } catch (err) {
         console.error('Failed to save the transcript highlight:', err);
@@ -2599,6 +2981,7 @@ export default function App() {
       const saved = savedChatHighlightIdRef.current;
       if (saved) {
         await hlApiFor(sel.chatId).recolor(saved, color);
+        setPopupNote((n) => n ?? { kind: 'chat', id: saved, text: '' });
         return;
       }
       const createPromise = hlApiFor(sel.chatId).create({
@@ -2611,7 +2994,11 @@ export default function App() {
       chatHighlightCreatePromiseRef.current = createPromise;
       try {
         const created = await createPromise;
-        if (created) savedChatHighlightIdRef.current = created.id;
+        if (created) {
+          savedChatHighlightIdRef.current = created.id;
+          setPopupNote((n) => n ?? { kind: 'chat', id: created.id, text: '' });
+          rememberDefinition('chat', created.id);
+        }
       } finally {
         chatHighlightCreatePromiseRef.current = null;
       }
@@ -2620,6 +3007,7 @@ export default function App() {
     const saved = savedHighlightIdRef.current;
     if (saved) {
       await updateHighlight(saved, { color });
+      setPopupNote((n) => n ?? { kind: 'pdf', id: saved, text: '' });
       return;
     }
     const sel = pendingPdfSelectionRef.current;
@@ -2633,11 +3021,171 @@ export default function App() {
     pdfHighlightCreatePromiseRef.current = createPromise;
     try {
       const created = await createPromise;
-      if (created) savedHighlightIdRef.current = created.id;
+      if (created) {
+        savedHighlightIdRef.current = created.id;
+        setPopupNote((n) => n ?? { kind: 'pdf', id: created.id, text: '' });
+        rememberDefinition('pdf', created.id);
+      }
     } finally {
       pdfHighlightCreatePromiseRef.current = null;
     }
   };
+
+  // The popup's note field saved (Enter / leaving the field): one note per
+  // highlight, an empty text deletes it. The drawer and the notes page
+  // reload from the same source of truth.
+  const handleSaveHighlightNote = async (text: string) => {
+    const target = popupNote;
+    if (!target) return;
+    const chatId =
+      target.kind === 'chat'
+        ? pendingChatSelectionRef.current?.chatId ?? activeChatId
+        : activeChatId;
+    if (!chatId) return;
+    try {
+      const saved = await api.saveHighlightNote(target.kind, target.id, chatId, text);
+      setPopupNote((n) => (n && n.id === target.id ? { ...n, text: saved?.text ?? '' } : n));
+      invalidateTreeHighlights();
+      reloadAllNotes();
+    } catch (err) {
+      console.error('Failed to save the note:', err);
+    }
+  };
+
+  // `/note` in the composer: a free note on the open chat, drawn after the
+  // message it was written under.
+  const handleAddChatNote = async (text: string, anchorMessageId: string | null) => {
+    const chatId = activeChatIdRef.current;
+    if (!chatId) return;
+    try {
+      const note = await api.createChatNote(chatId, text, anchorMessageId);
+      setChatNotes((prev) => (activeChatIdRef.current === chatId ? [...prev, note] : prev));
+      reloadAllNotes();
+    } catch (err) {
+      console.error('Failed to add the note:', err);
+    }
+  };
+
+  // A note line was edited in place; an emptied text deletes the note.
+  const handleUpdateChatNote = async (id: string, text: string) => {
+    try {
+      const updated = await api.updateNote(id, text);
+      setChatNotes((prev) => (updated ? prev.map((n) => (n.id === id ? updated : n)) : prev.filter((n) => n.id !== id)));
+      reloadAllNotes();
+    } catch (err) {
+      console.error('Failed to update the note:', err);
+    }
+  };
+
+  // Right-click "Delete note" (design/mockup-note-delete.html, 2026-11-21):
+  // the note goes, the mark (if any) stays. The question comes first (user
+  // rule 2026-11-22); the chat's own line list, the drawer's note and the
+  // all-notes page all refresh from the same delete.
+  const handleConfirmDeleteNote = async () => {
+    const prompt = deleteNotePrompt;
+    if (!prompt) return;
+    setDeleteNotePrompt(null);
+    const { id } = prompt;
+    try {
+      await api.deleteNote(id);
+      setChatNotes((prev) => prev.filter((n) => n.id !== id));
+      invalidateTreeHighlights();
+      reloadAllNotes();
+    } catch (err) {
+      console.error('Failed to delete the note:', err);
+    }
+  };
+
+  // A card on the notes page: open the chat the note lives in and land on
+  // the passage — the same landing as a drawer card. A chat mark uses the
+  // transcript's pending-scroll; the source marks wait for their pane.
+  const handleNoteJump = (item: NoteOverviewItem) => {
+    setViewMode('chat');
+    const targetChatId = item.highlightKind === 'chat' ? item.chatId : item.rootChatId;
+    if (item.highlightKind === 'chat' && item.location && 'messageId' in item.location) {
+      const loc = item.location;
+      const range = item.color
+        ? { startOffset: loc.startOffset, endOffset: loc.endOffset, color: item.color }
+        : undefined;
+      if (targetChatId === activeChatIdRef.current) {
+        chatAreaRef.current?.scrollToMessage(loc.messageId, range);
+      } else {
+        pendingChatScrollRef.current = { chatId: targetChatId, messageId: loc.messageId, ...range };
+        void handleSelectChat(targetChatId);
+      }
+      return;
+    }
+    if (!item.highlightKind) {
+      // A free note: the chat itself is the place; its line sits after the
+      // anchor message.
+      if (targetChatId !== activeChatIdRef.current) {
+        if (item.anchorMessageId) {
+          pendingChatScrollRef.current = { chatId: targetChatId, messageId: item.anchorMessageId };
+        }
+        void handleSelectChat(targetChatId);
+      } else if (item.anchorMessageId) {
+        chatAreaRef.current?.scrollToMessage(item.anchorMessageId);
+      }
+      return;
+    }
+    pendingNoteJumpRef.current = item;
+    if (targetChatId !== activeChatIdRef.current) {
+      void handleSelectChat(targetChatId);
+    } else {
+      // Same tree, already open: the effect below runs on the next change
+      // only, so resolve right away.
+      runPendingNoteJump();
+    }
+  };
+
+  const noteItemToTreeHighlight = (item: NoteOverviewItem): TreeHighlight | null => {
+    const loc = item.location;
+    const base = { id: item.highlightId ?? '', color: item.color ?? 'yellow', text: item.quote ?? '', createdAt: item.createdAt, updatedAt: item.updatedAt };
+    if (item.highlightKind === 'pdf' && loc && 'pageNumber' in loc) {
+      return { kind: 'pdf', ...base, paperId: '', pageNumber: loc.pageNumber, rects: [], chatId: item.chatId };
+    }
+    if (item.highlightKind === 'transcript' && loc && 'startSeconds' in loc) {
+      return { kind: loc.source === 'chapter' ? 'chapter' : 'transcript', ...base, videoId: '', startOffset: 0, endOffset: 0, startSeconds: loc.startSeconds, childChatId: null };
+    }
+    if (item.highlightKind === 'html' && loc && 'section' in loc) {
+      return { kind: 'html', ...base, htmlSourceId: '', chatId: item.chatId, anchor: loc.anchor, section: loc.section };
+    }
+    return null;
+  };
+
+  const runPendingNoteJump = () => {
+    const item = pendingNoteJumpRef.current;
+    if (!item) return;
+    const ready =
+      item.highlightKind === 'pdf'
+        ? highlights.some((h) => h.id === item.highlightId)
+        : item.highlightKind === 'transcript'
+          ? transcriptHighlights.some((h) => h.id === item.highlightId)
+          : item.highlightKind === 'html'
+            ? htmlHl.highlights.some((h) => h.id === item.highlightId)
+            : false;
+    if (!ready) return;
+    const target = noteItemToTreeHighlight(item);
+    pendingNoteJumpRef.current = null;
+    if (!target) return;
+    // One frame for the pane to lay out its pages before it is asked to scroll.
+    requestAnimationFrame(() => handleDrawerJump(target));
+  };
+  useEffect(() => {
+    if (pendingNoteJumpRef.current && activeChat?.id === pendingNoteJumpRef.current.rootChatId) runPendingNoteJump();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeChat?.id, highlights, transcriptHighlights, htmlHl.highlights]);
+
+  // The open chat's free notes travel with the chat.
+  useEffect(() => {
+    const id = activeChat?.id ?? null;
+    if (!id) { setChatNotes([]); return; }
+    let cancelled = false;
+    api.listChatNotes(id)
+      .then((notes) => { if (!cancelled) setChatNotes(notes); })
+      .catch((err: unknown) => console.error('Failed to load notes:', err));
+    return () => { cancelled = true; };
+  }, [activeChat?.id]);
 
   // Create a child chat branched from the word shown in the popup, then open
   // it. When the popup came from a PDF selection (Slice 06), also save a
@@ -2733,6 +3281,7 @@ export default function App() {
     creatingChildRef.current = false;
     setCreatingChild(false);
     setPopup(null);
+    setPopupMark(null);
     pendingPdfSelectionRef.current = null;
     savedHighlightIdRef.current = null;
     pendingChatSelectionRef.current = null;
@@ -2751,13 +3300,16 @@ export default function App() {
       try {
         if (savedHtmlHl) {
           await htmlHl.linkChat(savedHtmlHl, child.id);
+          rememberBranchEntry(child.id, { kind: 'html', highlightId: savedHtmlHl });
         } else {
-          await htmlHl.create({
+          const created = await htmlHl.create({
             color: activeColor,
             anchor: htmlSel.anchor,
             section: htmlSel.section,
             chatId: child.id,
           });
+          rememberDefinition('html', created.id);
+          rememberBranchEntry(child.id, { kind: 'html', highlightId: created.id });
         }
       } catch (err) {
         console.error('Failed to link the HTML highlight:', err);
@@ -2776,6 +3328,7 @@ export default function App() {
         if (savedTh) {
           const updated = await api.updateTranscriptHighlight(savedTh, { childChatId: child.id });
           if (updated) setTranscriptHighlights(prev => prev.map(h => (h.id === savedTh ? updated : h)));
+          rememberBranchEntry(child.id, { kind: 'transcript', highlightId: savedTh });
         } else {
           const created = await api.createTranscriptHighlight(treeVideo.id, {
             color: activeColor,
@@ -2786,7 +3339,11 @@ export default function App() {
             source: transcriptSel.markSource ?? 'transcript',
             childChatId: child.id,
           });
-          if (created) setTranscriptHighlights(prev => [...prev, created]);
+          if (created) {
+            setTranscriptHighlights(prev => [...prev, created]);
+            rememberDefinition('transcript', created.id);
+            rememberBranchEntry(child.id, { kind: 'transcript', highlightId: created.id });
+          }
         }
       } catch (err) {
         console.error('Failed to link the transcript highlight:', err);
@@ -2797,21 +3354,26 @@ export default function App() {
       if (fromPdf) {
         if (saved) {
           await updateHighlight(saved, { chatId: child.id });
+          rememberBranchEntry(child.id, { kind: 'pdf', highlightId: saved });
         } else if (sel) {
-          await createHighlight({
+          const created = await createHighlight({
             color: activeColor,
             text: sel.text,
             pageNumber: sel.pageNumber,
             rects: sel.rects,
             chatId: child.id,
           });
+          if (created) {
+            rememberDefinition('pdf', created.id);
+            rememberBranchEntry(child.id, { kind: 'pdf', highlightId: created.id });
+          }
         }
       } else if (chatSel && !savedChatHl) {
         // Mockup Sektion 03: "The selection that spawned the branch stays
         // visibly highlighted in the parent." Ohne vorherigen Swatch-Klick
         // wird die Selektion in der aktiven Farbe markiert, direkt verlinkt
         // mit dem neuen Branch.
-        await hlApiFor(chatSel.chatId).create({
+        const created = await hlApiFor(chatSel.chatId).create({
           messageId: chatSel.messageId,
           color: activeColor,
           text: chatSel.text,
@@ -2819,10 +3381,15 @@ export default function App() {
           endOffset: chatSel.endOffset,
           childChatId: child.id,
         });
+        if (created) {
+          rememberDefinition('chat', created.id);
+          rememberBranchEntry(child.id, { kind: 'chat', highlightId: created.id });
+        }
       } else if (chatSel && savedChatHl) {
         // Ein Swatch-Klick hat die Markierung schon angelegt — jetzt
         // nachträglich mit dem neuen Branch verknüpfen.
         await hlApiFor(chatSel.chatId).linkChat(savedChatHl, child.id);
+        rememberBranchEntry(child.id, { kind: 'chat', highlightId: savedChatHl });
       }
       await refreshTree();
       await handleSelectChat(child.id);
@@ -2845,6 +3412,7 @@ export default function App() {
     if (!activeChatId) return;
     const quoteChatId = activeChatId;
     setPopup(null);
+    setPopupMark(null);
     const fromPdf = popupHasPdfSelection;
     const transcriptSel = pendingTranscriptSelectionRef.current;
     const chatSel = pendingChatSelectionRef.current;
@@ -2914,6 +3482,7 @@ export default function App() {
     if (pendingHtmlCreate) {
       const created = await pendingHtmlCreate.catch(() => null);
       if (created) {
+        rememberDefinition('html', created.id);
         setComposerQuote((prev) =>
           prev && prev.chatId === quoteChatId && prev.text === word
             ? { ...prev, highlightId: created.id }
@@ -2925,6 +3494,7 @@ export default function App() {
     if (pendingCreate) {
       const created = await pendingCreate.catch(() => null);
       if (created) {
+        rememberDefinition('chat', created.id);
         setComposerQuote((prev) =>
           prev && prev.chatId === quoteChatId && prev.text === word
             ? { ...prev, highlightId: created.id }
@@ -2938,6 +3508,12 @@ export default function App() {
   // via a swatch click stays — picking a color IS the save (Issue 04).
   const handleClosePopup = () => {
     setPopup(null);
+    setPopupNote(null);
+    setPopupMark(null);
+    pendingTranscriptSelectionRef.current = null;
+    savedTranscriptHighlightIdRef.current = null;
+    setPopupHasTranscriptSelection(false);
+    setPopupHasTranscriptMark(false);
     clearHtmlSelection();
     pendingPdfSelectionRef.current = null;
     savedHighlightIdRef.current = null;
@@ -2949,120 +3525,162 @@ export default function App() {
     setHoldPdfSelection(false);
   };
 
-  // Recolor from the highlight actions menu. The menu stays open (matches
-  // Syflo) so adjacent highlights can be compared; patch the menu's copy so
-  // the ring moves to the new color immediately.
-  const handleMenuChangeColor = async (color: HighlightColor) => {
-    const menu = highlightMenu;
-    if (!menu) return;
-    setHighlightMenu({ ...menu, highlight: { ...menu.highlight, color } });
-    await updateHighlight(menu.highlight.id, { color });
+  // ─── An existing mark in the selection popup (mockup variant B) ───────────
+
+  // Open the popup for a mark: the definition of its passage, its color in
+  // the ring, its note in the field. The note is known from the all-notes
+  // list when the mark has one; otherwise the tree's highlight list says.
+  const openMarkPopup = (mark: PopupMark, x: number, y: number, context: string) => {
+    setActiveColor(mark.color);
+    void openPopupWithExplanation({ word: mark.text, context, x, y }, { kind: mark.kind, id: mark.id });
+    setPopupMark(mark);
+    const known = allNotes.find((n) => n.highlightKind === mark.kind && n.highlightId === mark.id);
+    setPopupNote({ kind: mark.kind, id: mark.id, text: known?.text ?? '' });
+    if (known || !activeChatId) return;
+    api.listTreeHighlights(activeChatId)
+      .then((items) => {
+        const hit = items.find((i) => i.id === mark.id);
+        if (hit?.note) setPopupNote((n) => (n && n.id === mark.id ? { ...n, text: hit.note ?? '' } : n));
+      })
+      .catch(() => {});
   };
 
-  const handleMenuDelete = async () => {
-    const menu = highlightMenu;
-    setHighlightMenu(null);
-    if (menu) await removeHighlight(menu.highlight.id);
+  // Forget every surface's pending selection before a mark takes the popup —
+  // the twin of what each selection handler does for the other surfaces.
+  const forgetSelections = () => {
+    clearHtmlSelection();
+    pendingPdfSelectionRef.current = null;
+    savedHighlightIdRef.current = null;
+    setPopupHasPdfSelection(false);
+    pendingChatSelectionRef.current = null;
+    savedChatHighlightIdRef.current = null;
+    setPopupHasChatSelection(false);
+    setPendingChatSelection(null);
+    setHoldPdfSelection(false);
+    pendingTranscriptSelectionRef.current = null;
+    savedTranscriptHighlightIdRef.current = null;
+    setPopupHasTranscriptSelection(false);
+    setPopupHasTranscriptMark(false);
   };
 
-  const handleMenuOpenChat = async () => {
-    const menu = highlightMenu;
-    setHighlightMenu(null);
-    if (menu?.highlight.chatId) await handleSelectChat(menu.highlight.chatId);
+  const handlePdfMarkClick = (h: Highlight, x: number, y: number) => {
+    forgetSelections();
+    // The mark is saved already: `saved` is all a pick or a branch needs.
+    savedHighlightIdRef.current = h.id;
+    setPopupHasPdfSelection(true);
+    openMarkPopup(
+      { kind: 'pdf', id: h.id, text: h.text, color: h.color, linkedChatId: h.chatId, ownerChatId: null },
+      x, y, contextAroundSelection(h.text),
+    );
   };
 
-  // Recolor/delete for an existing chat-text highlight — same menu component
-  // and same stays-open recolor semantics as the PDF variant.
-  const handleChatMenuChangeColor = async (color: HighlightColor) => {
-    const menu = chatHighlightMenu;
-    if (!menu) return;
-    setChatHighlightMenu({ ...menu, highlight: { ...menu.highlight, color } });
-    await hlApiFor(menu.highlight.chatId).recolor(menu.highlight.id, color);
+  const handleChatMarkClick = (h: MessageHighlight, x: number, y: number) => {
+    forgetSelections();
+    pendingChatSelectionRef.current = {
+      messageId: h.messageId, chatId: h.chatId, text: h.text,
+      startOffset: h.startOffset, endOffset: h.endOffset,
+    };
+    savedChatHighlightIdRef.current = h.id;
+    setPopupHasChatSelection(true);
+    // The definition reads the whole message the mark sits in, as a fresh
+    // selection in that bubble would.
+    const message = [activeChat, parentContext]
+      .find((c) => c?.id === h.chatId)?.messages.find((m) => m.id === h.messageId);
+    openMarkPopup(
+      { kind: 'chat', id: h.id, text: h.text, color: h.color, linkedChatId: h.childChatId, ownerChatId: h.chatId },
+      x, y, message?.content ?? h.text,
+    );
   };
 
-  const handleChatMenuDelete = async () => {
-    const menu = chatHighlightMenu;
-    setChatHighlightMenu(null);
-    if (menu) await hlApiFor(menu.highlight.chatId).remove(menu.highlight.id);
+  const handleVideoMarkClick = (h: TranscriptHighlight, x: number, y: number) => {
+    forgetSelections();
+    pendingTranscriptSelectionRef.current = {
+      text: h.text, seconds: h.startSeconds, startOffset: h.startOffset, endOffset: h.endOffset,
+      x, y, markSource: h.source ?? 'transcript',
+    };
+    savedTranscriptHighlightIdRef.current = h.id;
+    setPopupHasTranscriptSelection(true);
+    setPopupHasTranscriptMark(true);
+    openMarkPopup(
+      { kind: 'transcript', id: h.id, text: h.text, color: h.color, linkedChatId: h.childChatId, ownerChatId: null },
+      x, y, contextAroundSelection(h.text),
+    );
   };
 
-  const handleChatMenuOpenChat = async () => {
-    const menu = chatHighlightMenu;
-    setChatHighlightMenu(null);
-    if (menu?.highlight.childChatId) await handleSelectChat(menu.highlight.childChatId);
+  const handleHtmlMarkClick = (h: HtmlHighlight, x: number, y: number) => {
+    forgetSelections();
+    pendingHtmlSelectionRef.current = { text: h.anchor.exact, anchor: h.anchor, section: h.section, x, y };
+    savedHtmlHighlightIdRef.current = h.id;
+    setPopupHasHtmlSelection(true);
+    openMarkPopup(
+      { kind: 'html', id: h.id, text: h.anchor.exact, color: h.color, linkedChatId: h.chatId, ownerChatId: null },
+      x, y, `${h.anchor.prefix}${h.anchor.exact}${h.anchor.suffix}`,
+    );
   };
 
-  // Recolor/delete/open-chat for an existing video mark (transcript or
-  // chapter) — same menu component and same stays-open recolor semantics as
-  // the PDF and chat variants.
-  const handleVideoMenuChangeColor = async (color: HighlightColor) => {
-    const menu = videoHighlightMenu;
-    if (!menu) return;
-    setVideoHighlightMenu({ ...menu, highlight: { ...menu.highlight, color } });
-    const updated = await api.updateTranscriptHighlight(menu.highlight.id, { color });
-    if (updated) setTranscriptHighlights(prev => prev.map(h => (h.id === updated.id ? updated : h)));
-    // The tree-wide drawer carries video marks too — same freshness rule as
-    // the CRUD hooks (grill decision 9).
-    invalidateTreeHighlights();
+  const deleteMark = async (mark: PopupMark) => {
+    try {
+      if (mark.kind === 'pdf') {
+        await removeHighlight(mark.id);
+      } else if (mark.kind === 'chat' && mark.ownerChatId) {
+        await hlApiFor(mark.ownerChatId).remove(mark.id);
+      } else if (mark.kind === 'transcript') {
+        await api.deleteTranscriptHighlight(mark.id);
+        setTranscriptHighlights((prev) => prev.filter((h) => h.id !== mark.id));
+        invalidateTreeHighlights();
+      } else if (mark.kind === 'html') {
+        await htmlHl.remove(mark.id);
+      }
+      // The note goes with its mark; the notes page reloads from the truth.
+      reloadAllNotes();
+    } catch (err) {
+      console.error('Failed to delete the highlight:', err);
+    }
   };
 
-  const handleVideoMenuDelete = async () => {
-    const menu = videoHighlightMenu;
-    setVideoHighlightMenu(null);
-    if (!menu) return;
-    await api.deleteTranscriptHighlight(menu.highlight.id);
-    setTranscriptHighlights(prev => prev.filter(h => h.id !== menu.highlight.id));
-    invalidateTreeHighlights();
+  // The trash in the popup header. A mark that carries a note or a chat asks
+  // first (mockup §02) — the question names only what applies; a bare mark
+  // goes at once, re-selecting it is faster than a modal.
+  const handlePopupDelete = () => {
+    const mark = popupMark;
+    if (!mark) return;
+    const hasNote = Boolean(popupNote?.text);
+    if (hasNote || mark.linkedChatId) {
+      setDeleteMarkPrompt({ mark, hasNote });
+      return;
+    }
+    handleClosePopup();
+    void deleteMark(mark);
   };
 
-  const handleVideoMenuOpenChat = async () => {
-    const menu = videoHighlightMenu;
-    setVideoHighlightMenu(null);
-    if (menu?.highlight.childChatId) await handleSelectChat(menu.highlight.childChatId);
-  };
-
-  // Recolor/delete/open-chat for an existing HTML mark — the same menu and the
-  // same stays-open recolor semantics as the other three surfaces.
-  const handleHtmlMenuChangeColor = async (color: HighlightColor) => {
-    const menu = htmlHighlightMenu;
-    if (!menu) return;
-    setHtmlHighlightMenu({ ...menu, highlight: { ...menu.highlight, color } });
-    await htmlHl.recolor(menu.highlight.id, color);
-  };
-
-  const handleHtmlMenuDelete = async () => {
-    const menu = htmlHighlightMenu;
-    setHtmlHighlightMenu(null);
-    if (menu) await htmlHl.remove(menu.highlight.id);
-  };
-
-  const handleHtmlMenuOpenChat = async () => {
-    const menu = htmlHighlightMenu;
-    setHtmlHighlightMenu(null);
-    if (menu?.highlight.chatId) await handleSelectChat(menu.highlight.chatId);
+  const handleConfirmDeleteMark = async () => {
+    const prompt = deleteMarkPrompt;
+    setDeleteMarkPrompt(null);
+    handleClosePopup();
+    if (prompt) await deleteMark(prompt.mark);
   };
 
   // ─── Highlights-Drawer (mockup-highlights-overview.html, Variante A) ──────
 
-  // Rechtsklick auf eine Drawer-Karte → dasselbe HighlightActionsMenu wie im
-  // Dokument. Die Drawer-Items tragen alle Felder der jeweiligen
+  // Rechtsklick auf eine Drawer-Karte → dasselbe Popup wie der Klick auf die
+  // Markierung im Dokument. Die Drawer-Items tragen alle Felder der jeweiligen
   // Highlight-Form, nur `kind` (und bei Chat `chatTitle`) kommt weg.
   const handleDrawerItemContextMenu = (item: TreeHighlight, x: number, y: number) => {
     if (item.kind === 'pdf') {
       const { kind: _kind, ...highlight } = item;
-      setHighlightMenu({ highlight, x, y });
+      handlePdfMarkClick(highlight, x, y);
     } else if (item.kind === 'chat') {
       const { kind: _kind, chatTitle: _title, ...highlight } = item;
-      setChatHighlightMenu({ highlight, x, y });
+      handleChatMarkClick(highlight, x, y);
     } else if (item.kind === 'html') {
       const { kind: _kind, text: _text, ...highlight } = item;
-      setHtmlHighlightMenu({ highlight, x, y });
+      handleHtmlMarkClick(highlight, x, y);
     } else {
       // Video marks (transcript/chapter): the TreeHighlight row carries every
       // field of a TranscriptHighlight plus `kind` — which doubles as the
       // mark's `source`.
       const { kind, ...rest } = item;
-      setVideoHighlightMenu({ highlight: { ...rest, source: kind }, x, y });
+      handleVideoMarkClick({ ...rest, source: kind }, x, y);
     }
   };
 
@@ -3080,7 +3698,7 @@ export default function App() {
     // and lets it glow (the drawer row carries the anchor, so this works even
     // before the pane's own list has loaded).
     if (item.kind === 'html') {
-      htmlPaneRef.current?.scrollToAnchor(item.anchor);
+      htmlPaneRef.current?.scrollToAnchor(item.anchor, { color: item.color });
       return;
     }
     // A video mark lives in the pane, not in a chat: the pane opens the right
@@ -3189,13 +3807,40 @@ export default function App() {
   //                context pane (found via the quote text, parent_word).
   //   Without a visible center pane or without a match (e.g. highlight
   //   deleted): plain switch to the parent chat as before.
-  const handleBranchedFromClick = async () => {
+  const handleBranchedFromClick = async (anchor?: HTMLElement) => {
     const chat = activeChat;
     if (!chat?.parent_id) return;
     const parentId = chat.parent_id;
+    // The door the user came through wins (chat/branchEntry.ts, 2026-11-22),
+    // as long as that mark still exists; otherwise the rank below decides as
+    // before. A PDF door needs no case of its own — the PDF already leads.
+    const entry = branchEntriesRef.current.get(chat.id) ?? null;
+    if (entry?.kind === 'html' && treeHtml) {
+      const m = htmlHl.highlights.find((h) => h.id === entry.highlightId && h.chatId === chat.id);
+      if (m) { htmlPaneRef.current?.scrollToHighlight(m.id, { from: anchor }); return; }
+    }
+    if (entry?.kind === 'transcript' && treeVideo) {
+      const m = transcriptHighlights.find((h) => h.id === entry.highlightId && h.childChatId === chat.id);
+      if (m) { videoPaneRef.current?.showHighlight(m.id); return; }
+    }
+    if (entry?.kind === 'chat') {
+      try {
+        const m = (await api.listMessageHighlights(parentId))
+          .find((h) => h.id === entry.highlightId && h.childChatId === chat.id);
+        if (m) { await jumpToParentMark(parentId, m); return; }
+      } catch {
+        /* Backend unreachable — the rank below switches at least */
+      }
+    }
+    if (entry?.kind === 'word' && entry.chatId === parentId) {
+      await jumpToParentMark(parentId, { messageId: entry.messageId });
+      return;
+    }
     const linkedPdfHighlight = highlights.find((h) => h.chatId === chat.id);
     if (linkedPdfHighlight && treePaper) {
-      pdfViewRef.current?.scrollToHighlight(linkedPdfHighlight.id);
+      // The thread from the clicked quote to the mark leads the eye across
+      // the columns before the glow (mockup-jump-transition.html C).
+      pdfViewRef.current?.scrollToHighlight(linkedPdfHighlight.id, { from: anchor });
       return;
     }
     // Same move for a video tree (user report 2026-08-16: "going back from the
@@ -3204,7 +3849,7 @@ export default function App() {
     // second, and the glow.
     const linkedHtmlMark = htmlHl.highlights.find((h) => h.chatId === chat.id);
     if (linkedHtmlMark && treeHtml) {
-      htmlPaneRef.current?.scrollToHighlight(linkedHtmlMark.id);
+      htmlPaneRef.current?.scrollToHighlight(linkedHtmlMark.id, { from: anchor });
       return;
     }
     const linkedTranscriptMark = transcriptHighlights.find((h) => h.childChatId === chat.id);
@@ -3236,6 +3881,15 @@ export default function App() {
     } catch {
       /* Backend unreachable — at least switch to the parent chat below */
     }
+    await jumpToParentMark(parentId, match);
+  };
+
+  // The chat-text source of a branch: the parent pane scrolls to it when the
+  // branch layout shows one, otherwise the parent chat opens on it.
+  const jumpToParentMark = async (
+    parentId: string,
+    match: { messageId: string; startOffset?: number; endOffset?: number; color?: HighlightColor } | undefined,
+  ) => {
     if (match && parentPaneVisible && parentContext?.id === parentId) {
       setParentScrollTarget({ chatId: parentId, messageId: match.messageId });
       return;
@@ -3269,6 +3923,59 @@ export default function App() {
     () => (activeChat?.parent_id ? findChatInTree(chats, activeChat.parent_id)?.title ?? null : null),
     [chats, activeChat?.parent_id],
   );
+
+  // A fresh chat selection (or an unlinked chat mark) whose passage already
+  // has a branch under the chat it lives in: the popup offers THAT branch
+  // instead of a second one (user decision 2026-11-22, chat/branchEntry.ts).
+  // The ref is set right before the popup opens, so `popup` is the signal.
+  const wordLinkedChatId = useMemo(() => {
+    if (!popup || !popupHasChatSelection || popupMark?.linkedChatId) return null;
+    const sel = pendingChatSelectionRef.current;
+    if (!sel) return null;
+    return findChildByPassage(findChatInTree(chats, sel.chatId)?.children, sel.text)?.id ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [popup, popupHasChatSelection, popupMark, chats]);
+
+  // "Open linked chat": a mark that already has its branch opens it; a chat
+  // selection whose passage already has a branch becomes a second anchor of
+  // that branch. Either way the branch remembers this as its door.
+  const handleOpenLinkedChat = async () => {
+    const mark = popupMark;
+    const sel = pendingChatSelectionRef.current;
+    const chatId = mark?.linkedChatId ?? wordLinkedChatId;
+    if (chatHighlightCreatePromiseRef.current) {
+      await chatHighlightCreatePromiseRef.current.catch(() => null);
+    }
+    const savedChatHl = savedChatHighlightIdRef.current;
+    handleClosePopup();
+    if (!chatId) return;
+    try {
+      if (mark?.linkedChatId) {
+        rememberBranchEntry(chatId, { kind: mark.kind, highlightId: mark.id });
+      } else if (sel && savedChatHl) {
+        await hlApiFor(sel.chatId).linkChat(savedChatHl, chatId);
+        rememberBranchEntry(chatId, { kind: 'chat', highlightId: savedChatHl });
+        void refreshTree();
+      } else if (sel) {
+        const created = await hlApiFor(sel.chatId).create({
+          messageId: sel.messageId,
+          color: activeColor,
+          text: sel.text,
+          startOffset: sel.startOffset,
+          endOffset: sel.endOffset,
+          childChatId: chatId,
+        });
+        if (created) {
+          rememberDefinition('chat', created.id);
+          rememberBranchEntry(chatId, { kind: 'chat', highlightId: created.id });
+        }
+        void refreshTree();
+      }
+    } catch (err) {
+      console.error('Failed to link the mark to its branch:', err);
+    }
+    await handleSelectChat(chatId);
+  };
 
   // Click on a mind-map node (user request 2026-08-02): open the chat AND
   // jump to the passage it was opened from — the PDF highlight is scrolled to
@@ -3313,13 +4020,12 @@ export default function App() {
   // while it was open (user report 2026-08-11).
   const escapeTaken =
     modalOpen ||
+    // The map owns Escape: it leaves the map for the chat (ADR-0020 §00).
+    // Without this the ring's own Escape (enter/leave structure) took the key
+    // first and the map never closed (found by Playwright 2026-12-05).
+    viewMode === 'mindmap' ||
     popup !== null ||
-    // The highlight actions menus are MENUS, not modals: the ring walks into
-    // them and their colour swatches answer to ← → (user request 2026-08-12).
-    // Listing them as modal froze every arrow key while one was open.
-    highlightMenu !== null ||
-    chatHighlightMenu !== null ||
-    videoHighlightMenu !== null ||
+    deleteMarkPrompt !== null ||
     highlightsOpen ||
     (activeChatId ? asides[activeChatId] !== undefined : false);
 
@@ -3382,8 +4088,15 @@ export default function App() {
       return;
     }
 
-    if (position.region === 'sidebar' || position.region === 'map') {
+    if (position.region === 'sidebar') {
       void handleSelectChat(position.item);
+      return;
+    }
+    if (position.region === 'map') {
+      // Enter chooses the card under the ring; a second Enter walks through
+      // its door (§16 A) — the same two steps as the mouse.
+      if (position.item === mapSelectedId) void handleMindMapSelect(position.item);
+      else setMapSelectedId(position.item);
       return;
     }
     if (position.region === 'chat') {
@@ -3408,6 +4121,8 @@ export default function App() {
   const handleMindMapSelect = async (chatId: string) => {
     const node = findChatInTree(chats, chatId);
     await handleSelectChat(chatId);
+    // The map is a view of its own now: a card click lands in the chat.
+    setViewMode('chat');
     if (!node?.parent_id) return;
 
     let parentHighlights: MessageHighlight[] = [];
@@ -3416,11 +4131,15 @@ export default function App() {
     } catch {
       /* Backend unreachable — the chat switch above already happened */
     }
-    const jump = branchSourceJump(chatId, { pdfHighlights: highlights, parentHighlights });
+    const jump = branchSourceJump(
+      chatId,
+      { pdfHighlights: highlights, parentHighlights },
+      branchEntriesRef.current.get(chatId) ?? null,
+    );
     if (!jump) return;
 
     // The drawer, if open, lifts the same highlight into view.
-    setFocusedHighlightId(jump.highlightId);
+    if (jump.kind !== 'message') setFocusedHighlightId(jump.highlightId);
     if (jump.kind === 'pdf') {
       if (treePaper) pdfViewRef.current?.scrollToHighlight(jump.highlightId);
       return;
@@ -3432,6 +4151,50 @@ export default function App() {
     }
   };
 
+  // Escape leaves the map for the chat (ADR-0020 §00) — unless a field owns
+  // the key or the marks menu is open and takes it first. A chosen card
+  // (§16 A) is let go of first; the next Escape leaves.
+  useEffect(() => {
+    if (viewMode !== 'mindmap') {
+      setMapSelectedId(null);
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('[data-owns-escape], input, textarea')) return;
+      if (document.querySelector('[data-testid="mindmap-marks-menu"]')) return;
+      if (mapSelectedId) {
+        setMapSelectedId(null);
+        return;
+      }
+      setViewMode('chat');
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [viewMode, mapSelectedId]);
+
+  // A coach card or a link pill opens a chat from the map (ADR-0020): at the
+  // cited question, or with the side question already in the composer.
+  const handleMapOpenChat = async (
+    chatId: string,
+    opts?: { messageId?: string | null; composerText?: string },
+  ) => {
+    if (opts?.messageId && chatId !== activeChatIdRef.current) {
+      pendingChatScrollRef.current = { chatId, messageId: opts.messageId };
+    }
+    await handleSelectChat(chatId);
+    setViewMode('chat');
+    if (opts?.messageId && chatId === activeChatIdRef.current) {
+      chatAreaRef.current?.scrollToMessage(opts.messageId);
+    }
+    if (opts?.composerText) {
+      const text = opts.composerText;
+      // The chat column mounts on the next frame; the composer after it.
+      window.setTimeout(() => chatAreaRef.current?.focusComposer(text), 50);
+    }
+  };
+
   // What the new-tree prompt names as the incoming source.
   const pendingAttachIsHtml =
     pendingAttach?.kind === 'webpage' || (pendingAttach?.kind === 'file' && isHtmlFile(pendingAttach.file));
@@ -3439,6 +4202,8 @@ export default function App() {
     pendingAttach?.kind === 'file' ? pendingAttach.file.name
     : pendingAttach?.kind === 'webpage' ? pendingAttach.url
     : pendingAttach?.title;
+
+  const bookmarkedRootIds = new Set(bookmarks.map((b) => b.root_chat_id));
 
   return (
     <div className="flex h-screen overflow-hidden bg-white relative isolate">
@@ -3448,7 +4213,7 @@ export default function App() {
         collapse={treeCollapse}
         chats={chats}
         activeChatId={activeChatId}
-        onSelect={handleSelectChat}
+        onSelect={handleSidebarSelect}
         onNewChat={handleNewChat}
         onDelete={handleDeleteChat}
         onRename={handleRenameChat}
@@ -3460,55 +4225,86 @@ export default function App() {
         onToggleCategoryCollapsed={handleToggleCategoryCollapsed}
         onMoveChatToCategory={handleMoveChatToCategory}
         viewMode={viewMode}
-        onToggleView={() => setViewMode(v => v === 'chat' ? 'mindmap' : 'chat')}
+        onToggleView={() => setViewMode(v => v === 'mindmap' ? 'chat' : 'mindmap')}
+        onToggleNotes={() => setViewMode(v => (v === 'notes' ? 'chat' : 'notes'))}
+        noteGroups={noteGroups}
+        activeNoteGroupId={noteFocus?.rootChatId ?? null}
+        onSelectNoteGroup={(rootChatId) => setNoteFocus((f) => ({ rootChatId, tick: (f?.tick ?? 0) + 1 }))}
         onOpenSettings={openSettings}
         onOpenFeedback={() => { setFeedbackInitialText(''); setFeedbackOpen(true); }}
         collapsed={sidebarCollapsed}
         onToggleCollapsed={toggleSidebar}
         streamingChatIds={streamingChatIds}
         queuedChatIds={queuedChatIds}
+        bookmarkedRootIds={bookmarkedRootIds}
       />
 
-      <div className="flex-1 flex flex-col overflow-hidden">
-        {/* Mind map view: shown above the chat when the toggle is active.
-            The divider below it drags to resize the map vertically
-            (20–80% of the column, persisted). */}
-        {viewMode === 'mindmap' && (
-          <>
-            <div data-focus-region="map" style={{ height: `${mapPaneHeightPct}%` }}>
-              <MindMap
-                chats={chats}
-                activeChatId={activeChatId}
-                onSelect={handleMindMapSelect}
-              />
-            </div>
-            <div
-              role="separator"
-              aria-orientation="horizontal"
-              aria-label={S.resizeMindMap}
-              data-testid="mindmap-pane-resizer"
-              {...mapPaneResize}
-              className="h-1.5 shrink-0 cursor-row-resize bg-gray-200 hover:bg-blue-300 active:bg-blue-400 transition-colors"
+      <div className="flex-1 flex flex-col overflow-hidden relative">
+        {/* All-notes page (mockup-notes.html §03): takes the whole middle
+            column while the sidebar's note button is active. Laid over the
+            chat column instead of replacing it, so the open chat keeps its
+            state for the way back. z-40: the chat header below is itself
+            z-30, and a later sibling at the same level paints on top — the
+            header's title intercepted clicks on the map (found 2026-12-05). */}
+        {viewMode === 'notes' && (
+          <div className="absolute inset-0 z-40 bg-white">
+            <NotesPage
+              items={allNotes}
+              loading={allNotesLoading}
+              focusRootId={noteFocus?.rootChatId ?? null}
+              focusTick={noteFocus?.tick ?? 0}
+              onJump={handleNoteJump}
+              onDelete={(item) => setDeleteNotePrompt({ id: item.id, text: item.text, hasMark: Boolean(item.highlightId) })}
             />
-          </>
+          </div>
+        )}
+        {/* Mind map view (ADR-0020, mockup-learning-map.html §00): the map
+            takes the whole middle column like the notes page — laid over the
+            chat so the open chat keeps its state for the way back. A click on
+            a card opens that branch's chat; the sidebar switch (or Escape)
+            returns to the map. */}
+        {(viewMode === 'mindmap' || mapClosing) && (
+          <div
+            className={`absolute inset-0 z-40 bg-white ${mapClosing ? 'syflo-view-sink' : 'syflo-view-rise'}`}
+            data-focus-region="map"
+            data-testid="map-overlay"
+            data-closing={mapClosing ? 'true' : undefined}
+          >
+            <MindMap
+              chats={chats}
+              activeChatId={activeChatId}
+              onSelect={handleMindMapSelect}
+              selectedId={mapSelectedId}
+              onSelectedChange={setMapSelectedId}
+              onOpenChat={handleMapOpenChat}
+              autoRoundTick={mapAutoRoundTick}
+              autoRoundIds={mapRoundIds}
+            />
+          </div>
         )}
 
         {/* Chat area: takes full height in chat mode, or the bottom half in mind map mode.
             With a tree PDF open this becomes the three-column layout
             (design/mockup-pdf-layout.html): PDF center, active branch's chat
             right — the tree stays in the left sidebar. */}
-        <div className={`${viewMode === 'mindmap' ? 'flex-1 min-h-0' : 'h-full'} flex overflow-hidden`}>
+        <div className={`h-full flex overflow-hidden syflo-view-stage ${viewMode === 'mindmap' && mapFromBookmark ? 'syflo-view-dim' : ''}`}>
           {treePaper && activeChatId && (
             <PdfView
               ref={pdfViewRef}
+              bookmark={activeBookmark}
+              onDropBookmark={handleDropBookmark}
+              onJumpToBookmark={jumpToBookmark}
+              bookmarkEditTick={activeBookmark?.kind === 'pdf' ? bookmarkEditTick : 0}
+              bookmarkArriveTick={bookmarkArriveTick}
+              bookmarkCloseTick={bookmarkCloseTick}
+              bookmarkCard={bookmarkCardNode}
               pdfUrl={treePaper.pdf_url}
               title={treePaper.title ?? undefined}
               highlights={highlights}
+              notedIds={notedHighlightIds}
               onCaptureHighlight={(sel) => { pendingPdfSelectionRef.current = sel; }}
               onSelectionFinalized={handlePdfSelectionFinalized}
-              onColorHighlightClick={(h, e) =>
-                setHighlightMenu({ highlight: h, x: e.clientX, y: e.clientY })
-              }
+              onColorHighlightClick={(h, e) => handlePdfMarkClick(h, e.clientX, e.clientY)}
               keepSelectionVisible={holdPdfSelection && popup !== null}
               citations={citationsData.citations}
               onCitationClick={(citation, point) => {
@@ -3582,8 +4378,15 @@ export default function App() {
               onTranscriptSelection={handleTranscriptSelection}
               transcriptHighlights={transcriptHighlights}
               onChapterSelection={handleChapterSelection}
-              onHighlightMenu={(h, x, y) => setVideoHighlightMenu({ highlight: h, x, y })}
+              onHighlightMenu={handleVideoMarkClick}
               onRequestTranscript={() => void ensureTranscript()}
+              bookmark={activeBookmark}
+              onDropBookmark={handleDropBookmark}
+              onJumpToBookmark={jumpToBookmark}
+              bookmarkEditTick={activeBookmark?.kind === 'video' ? bookmarkEditTick : 0}
+              bookmarkArriveTick={bookmarkArriveTick}
+              bookmarkCloseTick={bookmarkCloseTick}
+              bookmarkCard={bookmarkCardNode}
             />
           )}
           {/* HTML tree: the page runs live in the middle column
@@ -3595,9 +4398,17 @@ export default function App() {
               source={treeHtml}
               highlights={htmlHl.highlights}
               onSelection={handleHtmlSelection}
-              onHighlightClick={(h, x, y) => setHtmlHighlightMenu({ highlight: h, x, y })}
+              onPointerDown={handleHtmlPointerDown}
+              onHighlightClick={handleHtmlMarkClick}
               onRetryFreeze={() => void handleRetryHtmlFreeze()}
               retryingFreeze={htmlFreezeRetrying}
+              bookmark={activeBookmark}
+              onDropBookmark={handleDropBookmark}
+              onJumpToBookmark={jumpToBookmark}
+              bookmarkEditTick={activeBookmark?.kind === 'html' ? bookmarkEditTick : 0}
+              bookmarkArriveTick={bookmarkArriveTick}
+              bookmarkCloseTick={bookmarkCloseTick}
+              bookmarkCard={bookmarkCardNode}
             />
           )}
           {/* No-PDF branch layout (mockup-chat-highlights-ask-in-chat.html,
@@ -3609,9 +4420,10 @@ export default function App() {
               highlights={parentChatHl.highlights}
               onOpenChat={handleSelectChat}
               onSelectChat={handleSelectChat}
+              onBranchWordClick={handleBranchWordClick}
               onWordRightClick={handleWordRightClick}
               onChatSelection={handleChatSelection}
-              onHighlightContextMenu={(h, x, y) => setChatHighlightMenu({ highlight: h, x, y })}
+              onHighlightContextMenu={handleChatMarkClick}
               pendingSelection={pendingChatSelection}
               scrollToMessageId={
                 parentScrollTarget?.chatId === parentContext.id
@@ -3657,6 +4469,22 @@ export default function App() {
           >
             <ChatArea
               ref={chatAreaRef}
+              bookmark={activeBookmark}
+              onDropBookmark={handleDropBookmark}
+              bookmarkSourceInHead={!(treePaper || treeHtml || treeVideo)}
+              onJumpToBookmark={jumpToBookmark}
+              bookmarkEditTick={activeBookmark?.kind === 'chat' ? bookmarkEditTick : 0}
+              bookmarkArriveTick={bookmarkArriveTick}
+              bookmarkCloseTick={bookmarkCloseTick}
+              bookmarkCard={bookmarkCardNode}
+              notes={chatNotes}
+              notedHighlightIds={notedHighlightIds}
+              onAddNote={handleAddChatNote}
+              onUpdateNote={handleUpdateChatNote}
+              onDeleteNote={(id) => {
+                const note = chatNotes.find((n) => n.id === id);
+                if (note) setDeleteNotePrompt({ id, text: note.text, hasMark: Boolean(note.highlightId) });
+              }}
               chat={activeChat}
               videoYoutubeId={treeVideo?.youtube_id}
               onTimeMarkClick={treeVideo ? (seconds) => videoPaneRef.current?.seekTo(seconds) : undefined}
@@ -3673,6 +4501,7 @@ export default function App() {
               onKeepAside={handleKeepAside}
               onBranchAside={handleBranchAside}
               onRetryMessage={handleRetryMessage}
+              onReaskMessage={handleReaskMessage}
               onContinueMessage={handleContinueMessage}
               onRetryLocalModel={(m) => handleRetryMessage(m, 'ollama')}
               hasLocalModel={ollamaModels.length > 0}
@@ -3750,6 +4579,7 @@ export default function App() {
               modelLabels={modelLabels}
               onWordRightClick={handleWordRightClick}
               onSelectChat={handleSelectChat}
+              onBranchWordClick={handleBranchWordClick}
               onBranchedFromClick={handleBranchedFromClick}
               parentTitle={activeParentTitle}
               onQuoteClick={handleQuoteJump}
@@ -3765,7 +4595,7 @@ export default function App() {
               }
               chatHighlights={activeChatHl.highlights}
               onChatSelection={handleChatSelection}
-              onHighlightContextMenu={(h, x, y) => setChatHighlightMenu({ highlight: h, x, y })}
+              onHighlightContextMenu={handleChatMarkClick}
               pendingSelection={pendingChatSelection}
               composerQuote={composerQuote && composerQuote.chatId === activeChat?.id ? composerQuote : null}
               onClearComposerQuote={() => setComposerQuote(null)}
@@ -3895,12 +4725,12 @@ export default function App() {
                     {treeVideo ? <TvMinimalPlay size={13} /> : treeHtml ? <Code size={13} /> : <FileText size={13} />}
                   </span>
                   <span className="min-w-0">
-                    {/* line-clamp-2 + title: ein sehr langer Name darf den
-                        Dialog nicht wachsen lassen, muss aber vollständig
-                        erreichbar bleiben. */}
+                    {/* line-clamp-2 + Kurzinfo: a very long name must not grow
+                        the dialog, but stays readable in full on hover. */}
                     <span
                       className="line-clamp-2 text-[13px] font-medium leading-snug text-gray-600"
-                      title={treeVideo ? treeVideo.title : treeHtml ? treeHtml.title : (treePaper?.title ?? undefined)}
+                      data-overflow-label=""
+                      {...overflowTip(plainMathText(treeVideo ? treeVideo.title : treeHtml ? treeHtml.title : (treePaper?.title ?? S.newTreeUntitledPdf)))}
                     >
                       {treeVideo
                         ? <MathText text={treeVideo.title} />
@@ -3938,7 +4768,8 @@ export default function App() {
               <span className="min-w-0">
                 <span
                   className="line-clamp-2 text-[13px] font-semibold leading-snug text-gray-900"
-                  title={pendingAttachTitle}
+                  data-overflow-label=""
+                  {...overflowTip(pendingAttachTitle ? plainMathText(pendingAttachTitle) : undefined)}
                 >
                   {pendingAttach.kind === 'file' || pendingAttach.kind === 'webpage'
                     ? pendingAttachTitle
@@ -4064,7 +4895,30 @@ export default function App() {
             : undefined
         }
         creating={creatingChild}
+        noteText={popupNote ? popupNote.text : null}
+        onSaveNote={popupNote ? handleSaveHighlightNote : undefined}
+        onDelete={popupMark ? handlePopupDelete : undefined}
+        onOpenLinkedChat={popupMark?.linkedChatId || wordLinkedChatId ? handleOpenLinkedChat : undefined}
       />
+
+      {deleteMarkPrompt && (
+        <DeleteHighlightDialog
+          text={deleteMarkPrompt.mark.text}
+          hasNote={deleteMarkPrompt.hasNote}
+          hasLinkedChat={Boolean(deleteMarkPrompt.mark.linkedChatId)}
+          onCancel={() => setDeleteMarkPrompt(null)}
+          onConfirm={() => void handleConfirmDeleteMark()}
+        />
+      )}
+
+      {deleteNotePrompt && (
+        <DeleteNoteDialog
+          text={deleteNotePrompt.text}
+          hasMark={deleteNotePrompt.hasMark}
+          onCancel={() => setDeleteNotePrompt(null)}
+          onConfirm={() => void handleConfirmDeleteNote()}
+        />
+      )}
 
       {/* Paper-search modal (Slice 07): search OpenAlex + arXiv and import
           an open-access PDF into the active chat tree. */}
@@ -4096,73 +4950,6 @@ export default function App() {
         />
       )}
 
-      {/* Actions menu for an existing highlight: recolor / delete / open
-          linked chat (Slice 06). */}
-      {highlightMenu && (
-        <HighlightActionsMenu
-          highlight={highlightMenu.highlight}
-          x={highlightMenu.x}
-          y={highlightMenu.y}
-          onClose={() => setHighlightMenu(null)}
-          onChangeColor={handleMenuChangeColor}
-          onDelete={handleMenuDelete}
-          onOpenChat={handleMenuOpenChat}
-        />
-      )}
-
-      {/* Actions menu for an existing chat-text highlight: recolor / delete /
-          open linked chat. chatId here is the menu's generic "linked branch"
-          slot — fed from childChatId, NOT MessageHighlight.chatId (the
-          containing chat, always set). */}
-      {chatHighlightMenu && (
-        <HighlightActionsMenu
-          highlight={{
-            color: chatHighlightMenu.highlight.color,
-            chatId: chatHighlightMenu.highlight.childChatId,
-          }}
-          x={chatHighlightMenu.x}
-          y={chatHighlightMenu.y}
-          onClose={() => setChatHighlightMenu(null)}
-          onChangeColor={handleChatMenuChangeColor}
-          onDelete={handleChatMenuDelete}
-          onOpenChat={handleChatMenuOpenChat}
-        />
-      )}
-
-      {/* Actions menu for an existing HTML mark: recolor / delete / open the
-          linked chat — the same gesture on the fourth surface. */}
-      {htmlHighlightMenu && (
-        <HighlightActionsMenu
-          highlight={{
-            color: htmlHighlightMenu.highlight.color,
-            chatId: htmlHighlightMenu.highlight.chatId,
-          }}
-          x={htmlHighlightMenu.x}
-          y={htmlHighlightMenu.y}
-          onClose={() => setHtmlHighlightMenu(null)}
-          onChangeColor={handleHtmlMenuChangeColor}
-          onDelete={handleHtmlMenuDelete}
-          onOpenChat={handleHtmlMenuOpenChat}
-        />
-      )}
-
-      {/* Actions menu for an existing video mark (transcript or chapter):
-          recolor / delete / open linked chat — the same gesture on the third
-          surface (parity request 2026-09-10). */}
-      {videoHighlightMenu && (
-        <HighlightActionsMenu
-          highlight={{
-            color: videoHighlightMenu.highlight.color,
-            chatId: videoHighlightMenu.highlight.childChatId,
-          }}
-          x={videoHighlightMenu.x}
-          y={videoHighlightMenu.y}
-          onClose={() => setVideoHighlightMenu(null)}
-          onChangeColor={handleVideoMenuChangeColor}
-          onDelete={handleVideoMenuDelete}
-          onOpenChat={handleVideoMenuOpenChat}
-        />
-      )}
     </div>
   );
 }

@@ -19,6 +19,7 @@ import { TvMinimalPlay, X, Search, Loader2, Plus, Play } from 'lucide-react';
 import { api } from '../../api';
 import { useStrings } from '../../strings';
 import type { VideoSearchResult } from '../../types';
+import { overflowTipFromText } from '../../overflowTip';
 
 interface Props {
   onClose: () => void;
@@ -228,10 +229,10 @@ export function YouTubeSearchModal({ onClose, onImport }: Props) {
                         </span>
                       )}
                     </div>
-                    <div className="min-w-0">
-                      <h4 className="text-sm font-semibold text-gray-900 leading-tight line-clamp-2">{r.title}</h4>
+                    <div className="min-w-0" {...overflowTipFromText({ wide: true })}>
+                      <h4 data-overflow-label="" className="text-sm font-semibold text-gray-900 leading-tight line-clamp-2">{r.title}</h4>
                       <p className="text-xs text-gray-500 mt-0.5 truncate flex items-center gap-1.5">
-                        <span className="truncate">{r.channel}</span>
+                        <span data-overflow-label="" className="truncate">{r.channel}</span>
                         {r.published && (
                           <>
                             <span aria-hidden className="w-[3px] h-[3px] rounded-full bg-gray-300 shrink-0" />
